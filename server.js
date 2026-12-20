@@ -1,0 +1,1456 @@
+require('dotenv').config();
+const express = require('express');
+const { createServer } = require('node:http');
+const path = require('node:path');
+const { Server: SocketIOServer } = require('socket.io');
+
+const { connectDatabase } = require('./src/lib/db');
+const {
+  hashPassword,
+  verifyPassword,
+  safeEqualText,
+  encryptSecret,
+  createSessionToken,
+  hashToken,
+  createId,
+  isPersistentCredentialsKeySet,
+} = require('./src/lib/crypto');
+const {
+  isValidEmail,
+  normalizeAppPassword,
+  pickAccountColor,
+  sanitizeImapHost,
+  sanitizeImapPort,
+  assertPublicImapHost,
+  serializeJsonForScript,
+  sanitizeAccountForClient,
+  sanitizeMessageSummary,
+  mergeLatestPerAccount,
+  matchesSearchQuery,
+  paginateHistoryChunk,
+  parseCorsOrigins,
+  isAllowedCorsOrigin,
+} = require('./src/lib/mail-utils');
+const {
+  formatImapError,
+  verifyImapConnection,
+  fetchMessagesFromImap,
+  searchMessagesOnImap,
+} = require('./src/lib/imap-service');
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+const ROOT_DIR = process.cwd();
+const ALLOWED_CORS_ORIGINS = parseCorsOrigins(process.env.CORS_ORIGINS || '');
+
+// Token lifetimes (short-lived in-memory access token + long-lived rotating HttpOnly refresh cookie)
+const ACCESS_TTL_MS = 1000 * 60 * 15; // 15 minutes
+const REFRESH_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+const REFRESH_COOKIE_NAME = 'mp_refresh';
+
+// MongoDB Atlas Free Tier (M0) & Gmail IMAP Rate-Limit Guards
+const SYNC_COOLDOWN_MS = Math.max(5000, Number(process.env.SYNC_COOLDOWN_MS) || 30000);
+const LIVE_SEARCH_COOLDOWN_MS = 15000;
+const REFRESH_ALL_STAGGER_MS = 400;
+const MAX_CACHED_MESSAGES_PER_ACCOUNT = Math.max(30, Number(process.env.MAX_CACHED_MESSAGES_PER_ACCOUNT) || 200);
+const STATS_CACHE_TTL_MS = 15000;
+const SESSION_CACHE_TTL_MS = 60000;
+const ACCOUNTS_CACHE_TTL_MS = 30000;
+
+// MongoDB projection to exclude heavy email body/HTML from list & count queries (saves M0 egress)
+const MESSAGE_SUMMARY_PROJECTION = { text: 0, htmlSafe: 0 };
+
+function parseCookies(cookieHeader) {
+  const result = {};
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return forwardedProto === 'https' || Boolean(req.secure);
+}
+
+function emitRefreshCookie(req, res, token) {
+  const maxAgeSec = Math.floor(REFRESH_TTL_MS / 1000);
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `Max-Age=${maxAgeSec}`,
+    'Path=/',
+    'HttpOnly',
+  ];
+  if (secure) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearRefreshCookie(req, res) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${REFRESH_COOKIE_NAME}=`,
+    'Max-Age=0',
+    'Path=/',
+    'HttpOnly',
+  ];
+  if (secure) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifySameOriginOrHeader(req) {
+  // Custom header blocks cross-site HTML form submissions
+  const custom = String(req.headers['x-requested-with'] || '');
+  if (custom === 'MailPulse') return true;
+
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  try {
+    const parsed = new URL(origin);
+    if (parsed.host.toLowerCase() === expectedHost) return true;
+    return isAllowedCorsOrigin(origin, ALLOWED_CORS_ORIGINS);
+  } catch {
+    return false;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function startServer() {
+  const db = await connectDatabase();
+  const col = db.collection;
+
+  // In-memory read caches to keep MongoDB Atlas M0 ops/sec & egress minimal
+  const sessionCache = new Map(); // tokenHash -> { session, cachedAt }
+  let accountsCache = { data: null, expiresAt: 0 };
+  let statsCache = { data: null, expiresAt: 0 };
+
+  // Gmail IMAP rate-limit & concurrency guards
+  const syncInFlight = new Set(); // accountId
+  const lastSyncAttemptAt = new Map(); // accountId -> timestamp ms
+  const lastLiveSearchAt = new Map(); // accountId -> timestamp ms
+
+  function invalidateDataCaches() {
+    accountsCache = { data: null, expiresAt: 0 };
+    statsCache = { data: null, expiresAt: 0 };
+  }
+
+  function invalidateSessionCaches() {
+    sessionCache.clear();
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  const httpServer = createServer(app);
+  const io = new SocketIOServer(httpServer, {
+    cors: ALLOWED_CORS_ORIGINS.size > 0
+      ? {
+          origin: Array.from(ALLOWED_CORS_ORIGINS),
+          credentials: true,
+          methods: ['GET', 'POST'],
+        }
+      : {
+          origin: false,
+        },
+  });
+
+  app.set('view engine', 'ejs');
+  app.set('views', path.join(ROOT_DIR, 'views'));
+
+  // Baseline HTTP security headers (iframe-safe; no X-Frame-Options)
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // Strict allowlist CORS (same-origin only by default; enable cross-origin via CORS_ORIGINS)
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (!origin) return next();
+
+    res.setHeader('Vary', 'Origin');
+
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    let isSameOrigin = false;
+    let normalizedOrigin = '';
+    try {
+      const parsed = new URL(origin);
+      normalizedOrigin = parsed.origin.toLowerCase();
+      isSameOrigin = parsed.host.toLowerCase() === expectedHost;
+    } catch {
+      return req.method === 'OPTIONS' ? res.status(403).end() : next();
+    }
+
+    if (isSameOrigin) {
+      return next();
+    }
+
+    if (isAllowedCorsOrigin(normalizedOrigin, ALLOWED_CORS_ORIGINS)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.setHeader('Access-Control-Max-Age', '600');
+      if (req.method === 'OPTIONS') {
+        return res.status(204).end();
+      }
+      return next();
+    }
+
+    if (req.method === 'OPTIONS') {
+      return res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+    }
+    return next();
+  });
+
+  app.use(express.json({ limit: '256kb' }));
+  app.use(express.urlencoded({ extended: true, limit: '64kb' }));
+  app.use(express.static(path.join(ROOT_DIR, 'public')));
+
+  // Simple in-memory sliding-window rate limiter for auth endpoints
+  const authAttemptMap = new Map();
+  const AUTH_WINDOW_MS = 15 * 60 * 1000;
+  const AUTH_MAX_ATTEMPTS = 10;
+
+  function checkAuthRateLimit(req, res, next) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const key = forwarded || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const entry = authAttemptMap.get(key);
+    if (!entry || entry.resetAt < now) {
+      authAttemptMap.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > AUTH_MAX_ATTEMPTS) {
+      const retrySec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySec));
+      return res.status(429).json({
+        error: `Too many authentication attempts. Please try again in ${Math.ceil(retrySec / 60)} minute(s).`,
+      });
+    }
+    next();
+  }
+
+  function clearAuthRateLimit(req) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const key = forwarded || req.socket.remoteAddress || 'unknown';
+    authAttemptMap.delete(key);
+  }
+
+  // Serve Alpine.js locally from node_modules (zero external CDN dependency)
+  app.get('/vendor/alpine.min.js', (_req, res) => {
+    res.sendFile(path.join(ROOT_DIR, 'node_modules', 'alpinejs', 'dist', 'cdn.min.js'));
+  });
+
+  // --- Token & Session Helpers (Access + Rotating Refresh) ---
+  async function issueTokenPair(req, res, adminId, rotatedFrom = null) {
+    const now = Date.now();
+
+    const accessToken = createSessionToken();
+    const accessHash = hashToken(accessToken);
+    const accessExpiresAt = now + ACCESS_TTL_MS;
+    const accessDoc = {
+      _id: `session:${accessHash}`,
+      type: 'session',
+      tokenHash: accessHash,
+      adminId,
+      createdAt: now,
+      expiresAt: accessExpiresAt,
+      expiresAtDate: new Date(accessExpiresAt),
+    };
+
+    const refreshToken = createSessionToken();
+    const refreshHash = hashToken(refreshToken);
+    const refreshExpiresAt = now + REFRESH_TTL_MS;
+    const refreshDoc = {
+      _id: `refresh:${refreshHash}`,
+      type: 'refresh_token',
+      tokenHash: refreshHash,
+      adminId,
+      rotatedFrom,
+      createdAt: now,
+      expiresAt: refreshExpiresAt,
+      expiresAtDate: new Date(refreshExpiresAt),
+    };
+
+    await Promise.all([col.insertOne(accessDoc), col.insertOne(refreshDoc)]);
+    sessionCache.set(accessHash, { session: accessDoc, cachedAt: now });
+    emitRefreshCookie(req, res, refreshToken);
+
+    return {
+      token: accessToken,
+      adminId,
+      expiresAt: accessExpiresAt,
+      expiresInMs: ACCESS_TTL_MS,
+    };
+  }
+
+  async function validateSessionToken(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string' || rawToken.length < 20) {
+      return null;
+    }
+    const tokenHash = hashToken(rawToken);
+    const now = Date.now();
+
+    const cached = sessionCache.get(tokenHash);
+    if (cached && now - cached.cachedAt < SESSION_CACHE_TTL_MS) {
+      if (Number(cached.session.expiresAt) >= now) {
+        return cached.session;
+      }
+      sessionCache.delete(tokenHash);
+      return null;
+    }
+
+    const session = await col.findOne({ _id: `session:${tokenHash}`, type: 'session' });
+    if (!session) return null;
+    if (Number(session.expiresAt) < now) {
+      await col.deleteOne({ _id: `session:${tokenHash}` });
+      sessionCache.delete(tokenHash);
+      return null;
+    }
+    sessionCache.set(tokenHash, { session, cachedAt: now });
+    return session;
+  }
+
+  function extractBearerToken(req) {
+    const header = req.headers.authorization || '';
+    if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
+      return null;
+    }
+    return header.slice(7).trim();
+  }
+
+  async function requireAuth(req, res, next) {
+    try {
+      const token = extractBearerToken(req);
+      const session = await validateSessionToken(token);
+      if (!session) {
+        return res.status(401).json({ error: 'Authentication required' });
+      }
+      req.admin = { adminId: session.adminId, tokenHash: session.tokenHash };
+      next();
+    } catch {
+      return res.status(401).json({ error: 'Invalid session' });
+    }
+  }
+
+  function getEnvAdminCredentials() {
+    const envId = (process.env.ADMIN_ID || '').trim();
+    const envPass = process.env.ADMIN_PASSWORD || '';
+    if (envPass) {
+      return { adminId: envId || 'admin', password: envPass };
+    }
+    return null;
+  }
+
+  async function getAuthState() {
+    const envCreds = getEnvAdminCredentials();
+    if (envCreds) {
+      return {
+        setupRequired: false,
+        authSource: 'env',
+        dbMode: db.mode,
+        collectionName: db.collectionName,
+        hasPersistentKey: isPersistentCredentialsKeySet(),
+        syncCooldownSec: Math.round(SYNC_COOLDOWN_MS / 1000),
+      };
+    }
+    const adminDoc = await col.findOne({ _id: 'config:admin', type: 'admin_config' });
+    return {
+      setupRequired: !adminDoc,
+      authSource: adminDoc ? 'db' : 'none',
+      dbMode: db.mode,
+      collectionName: db.collectionName,
+      hasPersistentKey: isPersistentCredentialsKeySet(),
+      syncCooldownSec: Math.round(SYNC_COOLDOWN_MS / 1000),
+    };
+  }
+
+  // Indexed & cached account counts (zero full-collection message scans!)
+  async function getAccountsWithCounts(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && accountsCache.data && accountsCache.expiresAt > now) {
+      return accountsCache.data;
+    }
+
+    const accounts = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
+    const enriched = await Promise.all(
+      accounts.map(async (acc) => {
+        const [indexedCount, unreadCount] = await Promise.all([
+          col.countDocuments({ type: 'message', accountId: acc.id }),
+          col.countDocuments({ type: 'message', accountId: acc.id, seen: false }),
+        ]);
+        return sanitizeAccountForClient({
+          ...acc,
+          indexedCount,
+          unreadCount,
+        });
+      }),
+    );
+
+    accountsCache = { data: enriched, expiresAt: now + ACCOUNTS_CACHE_TTL_MS };
+    return enriched;
+  }
+
+  async function getAccountMap() {
+    const accounts = await getAccountsWithCounts();
+    const map = new Map();
+    for (const acc of accounts) {
+      map.set(acc.id, {
+        id: acc.id,
+        email: acc.email,
+        label: acc.label || acc.email.split('@')[0],
+        color: acc.color,
+      });
+    }
+    return map;
+  }
+
+  async function pruneOldMessagesIfNeeded(accountId) {
+    const total = await col.countDocuments({ type: 'message', accountId });
+    if (total <= MAX_CACHED_MESSAGES_PER_ACCOUNT) return 0;
+
+    const toRemove = total - MAX_CACHED_MESSAGES_PER_ACCOUNT;
+    const oldest = await col.find(
+      { type: 'message', accountId },
+      { sort: { uid: 1 }, limit: toRemove, projection: { _id: 1 } },
+    );
+    if (oldest.length === 0) return 0;
+    const ids = oldest.map((d) => d._id);
+    await col.deleteMany({ _id: { $in: ids } });
+    return ids.length;
+  }
+
+  async function upsertParsedMessages(account, messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+
+    const ids = messages.map((m) => m._id);
+    const existingDocs = await col.find(
+      { _id: { $in: ids } },
+      { projection: { _id: 1, seen: 1, flagged: 1, userModifiedSeen: 1, userModifiedFlagged: 1 } },
+    );
+    const existingMap = new Map(existingDocs.map((d) => [d._id, d]));
+
+    let inserted = 0;
+    const ops = [];
+    const nowIso = new Date().toISOString();
+
+    for (const msg of messages) {
+      const existing = existingMap.get(msg._id);
+      if (existing) {
+        ops.push({
+          updateOne: {
+            filter: { _id: msg._id },
+            update: {
+              $set: {
+                seen: existing.userModifiedSeen ? existing.seen : msg.seen,
+                flagged: existing.userModifiedFlagged ? existing.flagged : msg.flagged,
+                updatedAt: nowIso,
+              },
+            },
+          },
+        });
+      } else {
+        inserted += 1;
+        ops.push({
+          updateOne: {
+            filter: { _id: msg._id },
+            update: {
+              $set: { ...msg, createdAt: nowIso },
+            },
+            upsert: true,
+          },
+        });
+      }
+    }
+
+    if (ops.length > 0) {
+      await col.bulkWrite(ops, { ordered: false });
+    }
+    if (inserted > 0) {
+      await pruneOldMessagesIfNeeded(account.id);
+    }
+    return inserted;
+  }
+
+  async function syncAccountLatest(account, limit = 3, { force = false } = {}) {
+    if (syncInFlight.has(account.id)) {
+      return { ok: true, skipped: true, reason: 'Sync already in progress.' };
+    }
+
+    const lastAttempt = lastSyncAttemptAt.get(account.id) || 0;
+    const elapsed = Date.now() - lastAttempt;
+    if (!force && elapsed < SYNC_COOLDOWN_MS) {
+      const waitSec = Math.ceil((SYNC_COOLDOWN_MS - elapsed) / 1000);
+      return {
+        ok: true,
+        cached: true,
+        reason: `Synced recently. Using cache (next live sync in ${waitSec}s to respect Gmail rate limits).`,
+      };
+    }
+
+    syncInFlight.add(account.id);
+    lastSyncAttemptAt.set(account.id, Date.now());
+    io.to('admin').emit('sync:start', { accountId: account.id, email: account.email, scope: 'latest' });
+
+    try {
+      const result = await fetchMessagesFromImap(account, { limit });
+      const newCount = await upsertParsedMessages(account, result.messages);
+      const nowIso = new Date().toISOString();
+
+      await col.updateOne(
+        { _id: `account:${account.id}` },
+        {
+          $set: {
+            status: 'synced',
+            lastSyncedAt: nowIso,
+            lastError: null,
+            totalMessages: result.totalMessages,
+            updatedAt: nowIso,
+          },
+        },
+      );
+
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('sync:complete', {
+        accountId: account.id,
+        email: account.email,
+        newCount,
+        totalMessages: result.totalMessages,
+        hasMoreOnServer: result.hasMoreOnServer,
+        lastSyncedAt: nowIso,
+        accounts,
+      });
+
+      return {
+        ok: true,
+        newCount,
+        totalMessages: result.totalMessages,
+        hasMoreOnServer: result.hasMoreOnServer,
+      };
+    } catch (err) {
+      const message = formatImapError(err);
+      const nowIso = new Date().toISOString();
+      await col.updateOne(
+        { _id: `account:${account.id}` },
+        {
+          $set: {
+            status: 'error',
+            lastError: message,
+            updatedAt: nowIso,
+          },
+        },
+      );
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('sync:error', {
+        accountId: account.id,
+        email: account.email,
+        error: message,
+        accounts,
+      });
+      return { ok: false, error: message };
+    } finally {
+      syncInFlight.delete(account.id);
+    }
+  }
+
+  // Socket.IO auth middleware
+  io.use(async (socket, next) => {
+    try {
+      const token = socket.handshake && socket.handshake.auth ? socket.handshake.auth.token : null;
+      const session = await validateSessionToken(token);
+      if (!session) {
+        return next(new Error('Unauthorized'));
+      }
+      socket.data.adminId = session.adminId;
+      next();
+    } catch {
+      next(new Error('Unauthorized'));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    socket.join('admin');
+    socket.emit('connected', { ok: true, dbMode: db.mode, collectionName: db.collectionName });
+
+    socket.on('ping:check', (callback) => {
+      if (typeof callback === 'function') {
+        callback({ ok: true, timestamp: Date.now() });
+      }
+    });
+  });
+
+  // SSR Entry Page
+  app.get('/', async (req, res) => {
+    const authState = await getAuthState();
+    const cookies = parseCookies(req.headers.cookie || '');
+    const clientAuthState = {
+      ...authState,
+      hasRefreshCookie: Boolean(cookies[REFRESH_COOKIE_NAME]),
+    };
+    res.render('index', {
+      title: 'MailPulse — Multi-Gmail IMAP Hub',
+      description: 'Manage multiple Gmail accounts with IMAP sync, fast search, scroll-up history chunks, and live Socket.IO updates.',
+      initialAuthState: clientAuthState,
+      initialAuthStateJson: serializeJsonForScript(clientAuthState),
+    });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, runtime: 'bun', dbMode: db.mode });
+  });
+
+  // --- Auth Endpoints ---
+  app.get('/api/auth/status', async (req, res) => {
+    const state = await getAuthState();
+    const token = extractBearerToken(req);
+    const session = token ? await validateSessionToken(token) : null;
+    res.json({
+      ...state,
+      authenticated: Boolean(session),
+      adminId: session ? session.adminId : null,
+    });
+  });
+
+  // Silent persistent login via rotating HttpOnly refresh token cookie
+  app.post('/api/auth/refresh', async (req, res) => {
+    if (!verifySameOriginOrHeader(req)) {
+      return res.status(403).json({ error: 'Invalid origin for token refresh.' });
+    }
+
+    const cookies = parseCookies(req.headers.cookie || '');
+    const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+    if (!rawRefresh || rawRefresh.length < 20) {
+      return res.status(401).json({ error: 'No active refresh token.' });
+    }
+
+    const refreshHash = hashToken(rawRefresh);
+    const doc = await col.findOne({ _id: `refresh:${refreshHash}`, type: 'refresh_token' });
+    if (!doc || Number(doc.expiresAt) < Date.now()) {
+      if (doc) await col.deleteOne({ _id: `refresh:${refreshHash}` });
+      clearRefreshCookie(req, res);
+      return res.status(401).json({ error: 'Refresh token expired. Please sign in again.' });
+    }
+
+    // Rotate refresh token (delete old hash, issue new pair)
+    await col.deleteOne({ _id: `refresh:${refreshHash}` });
+    const state = await getAuthState();
+    const envCreds = getEnvAdminCredentials();
+    const activeAdminId = envCreds ? envCreds.adminId : doc.adminId;
+    const pair = await issueTokenPair(req, res, activeAdminId, refreshHash);
+
+    res.json({
+      ok: true,
+      ...pair,
+      authSource: state.authSource,
+      dbMode: db.mode,
+      collectionName: db.collectionName,
+    });
+  });
+
+  app.post('/api/auth/setup', checkAuthRateLimit, async (req, res) => {
+    const envCreds = getEnvAdminCredentials();
+    if (envCreds) {
+      return res.status(409).json({ error: 'Admin account is already configured via environment variables.' });
+    }
+    const existing = await col.findOne({ _id: 'config:admin', type: 'admin_config' });
+    if (existing) {
+      return res.status(409).json({ error: 'Admin account has already been claimed. Please sign in.' });
+    }
+
+    const adminId = String(req.body.adminId || '').trim();
+    const password = String(req.body.password || '');
+    const confirmPassword = String(req.body.confirmPassword || '');
+
+    if (adminId.length < 3 || adminId.length > 48) {
+      return res.status(400).json({ error: 'Admin ID must be between 3 and 48 characters.' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
+
+    const adminDoc = {
+      _id: 'config:admin',
+      type: 'admin_config',
+      adminId,
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await col.insertOne(adminDoc);
+    } catch {
+      return res.status(409).json({ error: 'Admin account was already configured.' });
+    }
+
+    const pair = await issueTokenPair(req, res, adminId);
+    res.status(201).json({
+      ok: true,
+      ...pair,
+      authSource: 'db',
+      dbMode: db.mode,
+      collectionName: db.collectionName,
+    });
+  });
+
+  app.post('/api/auth/login', checkAuthRateLimit, async (req, res) => {
+    const adminId = String(req.body.adminId || '').trim();
+    const password = String(req.body.password || '');
+
+    if (!adminId || !password) {
+      return res.status(400).json({ error: 'Please enter both Admin ID and password.' });
+    }
+
+    const envCreds = getEnvAdminCredentials();
+    if (envCreds) {
+      if (!safeEqualText(adminId, envCreds.adminId) || !safeEqualText(password, envCreds.password)) {
+        return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+      }
+      clearAuthRateLimit(req);
+      const pair = await issueTokenPair(req, res, envCreds.adminId);
+      return res.json({
+        ok: true,
+        ...pair,
+        authSource: 'env',
+        dbMode: db.mode,
+        collectionName: db.collectionName,
+      });
+    }
+
+    const adminDoc = await col.findOne({ _id: 'config:admin', type: 'admin_config' });
+    if (!adminDoc) {
+      return res.status(403).json({ error: 'No admin account configured yet. Complete first-time setup first.' });
+    }
+    if (!safeEqualText(adminId, adminDoc.adminId) || !verifyPassword(password, adminDoc.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid Admin ID or password.' });
+    }
+
+    clearAuthRateLimit(req);
+    const pair = await issueTokenPair(req, res, adminDoc.adminId);
+    res.json({
+      ok: true,
+      ...pair,
+      authSource: 'db',
+      dbMode: db.mode,
+      collectionName: db.collectionName,
+    });
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    if (!verifySameOriginOrHeader(req)) {
+      return res.status(403).json({ error: 'Invalid origin for logout.' });
+    }
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      const accessHash = hashToken(bearer);
+      sessionCache.delete(accessHash);
+      await col.deleteOne({ _id: `session:${accessHash}` });
+    }
+    const cookies = parseCookies(req.headers.cookie || '');
+    const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+    if (rawRefresh) {
+      await col.deleteOne({ _id: `refresh:${hashToken(rawRefresh)}` });
+    }
+    clearRefreshCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, checkAuthRateLimit, async (req, res) => {
+    const envCreds = getEnvAdminCredentials();
+    if (envCreds) {
+      return res.status(400).json({
+        error: 'Admin credentials are managed via environment variables (ADMIN_ID / ADMIN_PASSWORD). Update them in Settings.',
+      });
+    }
+
+    const currentPassword = String(req.body.currentPassword || '');
+    const newPassword = String(req.body.newPassword || '');
+    const newAdminId = String(req.body.newAdminId || req.admin.adminId).trim();
+
+    if (newAdminId.length < 3 || newAdminId.length > 48) {
+      return res.status(400).json({ error: 'Admin ID must be between 3 and 48 characters.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+
+    const adminDoc = await col.findOne({ _id: 'config:admin', type: 'admin_config' });
+    if (!adminDoc || !verifyPassword(currentPassword, adminDoc.passwordHash)) {
+      return res.status(401).json({ error: 'Current password is incorrect.' });
+    }
+
+    await col.updateOne(
+      { _id: 'config:admin' },
+      {
+        $set: {
+          adminId: newAdminId,
+          passwordHash: hashPassword(newPassword),
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    );
+
+    // Revoke ALL active access sessions and refresh tokens across every device
+    await Promise.all([
+      col.deleteMany({ type: 'session' }),
+      col.deleteMany({ type: 'refresh_token' }),
+    ]);
+    invalidateSessionCaches();
+    clearAuthRateLimit(req);
+
+    const pair = await issueTokenPair(req, res, newAdminId);
+    res.json({ ok: true, ...pair });
+  });
+
+  // --- Accounts CRUD ---
+  app.get('/api/accounts', requireAuth, async (_req, res) => {
+    const accounts = await getAccountsWithCounts();
+    res.json({ accounts });
+  });
+
+  app.post('/api/accounts', requireAuth, async (req, res) => {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const rawPassword = String(req.body.appPassword || '');
+    const appPassword = normalizeAppPassword(rawPassword);
+    const label = String(req.body.label || '').trim().slice(0, 48);
+    const host = sanitizeImapHost(req.body.host);
+    const port = sanitizeImapPort(req.body.port);
+    const secure = req.body.secure !== false;
+    const verifyNow = Boolean(req.body.verifyNow);
+
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (appPassword.length < 6) {
+      return res.status(400).json({ error: 'Please enter a valid Gmail App Password (16 characters, spaces optional).' });
+    }
+    if (!host) {
+      return res.status(400).json({ error: 'IMAP host must be a valid domain name (e.g. imap.gmail.com).' });
+    }
+    try {
+      await assertPublicImapHost(host);
+    } catch (err) {
+      if (String(err.message || '').includes('restricted private or loopback')) {
+        return res.status(400).json({ error: formatImapError(err) });
+      }
+    }
+
+    const duplicate = await col.findOne({ type: 'account', email });
+    if (duplicate) {
+      return res.status(409).json({ error: 'This email account is already saved.' });
+    }
+
+    const existingCount = await col.countDocuments({ type: 'account' });
+    const id = createId('acc');
+    const nowIso = new Date().toISOString();
+    const accountDoc = {
+      _id: `account:${id}`,
+      type: 'account',
+      id,
+      email,
+      label: label || email.split('@')[0],
+      host,
+      port,
+      secure,
+      encryptedAppPassword: encryptSecret(appPassword),
+      color: pickAccountColor(existingCount),
+      status: 'idle',
+      lastSyncedAt: null,
+      lastError: null,
+      totalMessages: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (verifyNow) {
+      try {
+        const verified = await verifyImapConnection(accountDoc, appPassword);
+        accountDoc.status = 'connected';
+        accountDoc.totalMessages = verified.totalMessages;
+      } catch (err) {
+        return res.status(400).json({ error: formatImapError(err) });
+      }
+    }
+
+    await col.insertOne(accountDoc);
+    invalidateDataCaches();
+
+    const accounts = await getAccountsWithCounts(true);
+    const created = accounts.find((a) => a.id === id);
+    io.to('admin').emit('account:created', { account: created, accounts });
+
+    if (verifyNow) {
+      syncAccountLatest(accountDoc, 3, { force: true }).catch(() => {});
+    }
+
+    res.status(201).json({ ok: true, account: created, accounts });
+  });
+
+  app.put('/api/accounts/:id', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    const label = req.body.label !== undefined ? String(req.body.label || '').trim().slice(0, 48) : existing.label;
+    const host = req.body.host !== undefined ? sanitizeImapHost(req.body.host) : existing.host;
+    const port = req.body.port !== undefined ? sanitizeImapPort(req.body.port) : existing.port;
+    const secure = req.body.secure !== undefined ? Boolean(req.body.secure) : existing.secure;
+    const color = req.body.color !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(req.body.color))
+      ? String(req.body.color)
+      : existing.color;
+    const rawNewPassword = typeof req.body.appPassword === 'string' ? normalizeAppPassword(req.body.appPassword) : '';
+
+    if (!host) {
+      return res.status(400).json({ error: 'IMAP host must be a valid domain name (e.g. imap.gmail.com).' });
+    }
+    if (req.body.host !== undefined) {
+      try {
+        await assertPublicImapHost(host);
+      } catch (err) {
+        if (String(err.message || '').includes('restricted private or loopback')) {
+          return res.status(400).json({ error: formatImapError(err) });
+        }
+      }
+    }
+    if (rawNewPassword && rawNewPassword.length < 6) {
+      return res.status(400).json({ error: 'New App Password must be at least 6 characters.' });
+    }
+
+    const updates = {
+      label: label || existing.email.split('@')[0],
+      host,
+      port,
+      secure,
+      color,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (rawNewPassword) {
+      updates.encryptedAppPassword = encryptSecret(rawNewPassword);
+      updates.lastError = null;
+      updates.status = 'idle';
+      lastSyncAttemptAt.delete(id); // Allow immediate retry with new password
+    }
+
+    await col.updateOne({ _id: `account:${id}` }, { $set: updates });
+    invalidateDataCaches();
+
+    const accounts = await getAccountsWithCounts(true);
+    const updated = accounts.find((a) => a.id === id);
+    io.to('admin').emit('account:updated', { account: updated, accounts });
+
+    res.json({ ok: true, account: updated, accounts });
+  });
+
+  app.delete('/api/accounts/:id', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    await col.deleteOne({ _id: `account:${id}` });
+    await col.deleteMany({ type: 'message', accountId: id });
+    lastSyncAttemptAt.delete(id);
+    lastLiveSearchAt.delete(id);
+    invalidateDataCaches();
+
+    const accounts = await getAccountsWithCounts(true);
+    io.to('admin').emit('account:deleted', { accountId: id, accounts });
+
+    res.json({ ok: true, accounts });
+  });
+
+  app.post('/api/accounts/:id/test', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!account) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+    try {
+      const result = await verifyImapConnection(account);
+      await col.updateOne(
+        { _id: `account:${id}` },
+        {
+          $set: {
+            status: 'connected',
+            lastError: null,
+            totalMessages: result.totalMessages,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      );
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      res.json({ ok: true, totalMessages: result.totalMessages, accounts });
+    } catch (err) {
+      const error = formatImapError(err);
+      await col.updateOne(
+        { _id: `account:${id}` },
+        { $set: { status: 'error', lastError: error, updatedAt: new Date().toISOString() } },
+      );
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      res.status(400).json({ ok: false, error, accounts });
+    }
+  });
+
+  // --- Account Messages (Indexed projection queries, latest 3 + scroll-up 10-chunk history) ---
+  app.get('/api/accounts/:id/messages', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!account) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    const limit = Math.min(Math.max(Number(req.query.limit) || 3, 1), 50);
+    const beforeUid = req.query.beforeUid !== undefined && req.query.beforeUid !== ''
+      ? Number(req.query.beforeUid)
+      : null;
+    const filter = String(req.query.filter || 'all');
+
+    const dbFilter = { type: 'message', accountId: id };
+    if (filter === 'unread') dbFilter.seen = false;
+    else if (filter === 'starred') dbFilter.flagged = true;
+    if (beforeUid !== null && Number.isFinite(beforeUid)) {
+      dbFilter.uid = { $lt: beforeUid };
+    }
+
+    const rows = await col.find(dbFilter, {
+      sort: { uid: -1 },
+      limit: limit + 1,
+      projection: MESSAGE_SUMMARY_PROJECTION,
+    });
+    const hasMoreCached = rows.length > limit;
+    const items = rows.slice(0, limit);
+    const oldestUid = items.length > 0 ? Number(items[items.length - 1].uid) : null;
+
+    const accountMap = await getAccountMap();
+    const cachedCount = await col.countDocuments({ type: 'message', accountId: id });
+    const hasMoreOnServer = Number(account.totalMessages || 0) > cachedCount;
+
+    res.json({
+      account: sanitizeAccountForClient(account),
+      messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+      oldestUid,
+      hasMoreCached,
+      hasMore: hasMoreCached || hasMoreOnServer,
+    });
+  });
+
+  app.post('/api/accounts/:id/refresh', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!account) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    const limit = Math.min(Math.max(Number(req.body.limit) || 3, 1), 25);
+    const force = Boolean(req.body.force);
+    const syncResult = await syncAccountLatest(account, limit, { force });
+    const updatedAcc = await col.findOne({ _id: `account:${id}` });
+
+    const rows = await col.find(
+      { type: 'message', accountId: id },
+      { sort: { uid: -1 }, limit: limit + 1, projection: MESSAGE_SUMMARY_PROJECTION },
+    );
+    const hasMore = rows.length > limit || Boolean(syncResult.hasMoreOnServer);
+    const items = rows.slice(0, limit);
+    const oldestUid = items.length > 0 ? Number(items[items.length - 1].uid) : null;
+    const accountMap = await getAccountMap();
+    const accounts = await getAccountsWithCounts();
+
+    res.status(syncResult.ok ? 200 : 502).json({
+      ok: syncResult.ok,
+      cached: Boolean(syncResult.cached),
+      skipped: Boolean(syncResult.skipped),
+      reason: syncResult.reason || null,
+      error: syncResult.error || null,
+      newCount: syncResult.newCount || 0,
+      account: sanitizeAccountForClient(updatedAcc),
+      accounts,
+      messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+      oldestUid,
+      hasMore,
+    });
+  });
+
+  app.post('/api/accounts/:id/history', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!account) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    const chunkSize = Math.min(Math.max(Number(req.body.limit) || 10, 1), 30);
+    const beforeUid = req.body.beforeUid !== undefined && req.body.beforeUid !== null && req.body.beforeUid !== ''
+      ? Number(req.body.beforeUid)
+      : null;
+
+    const cachedFilter = { type: 'message', accountId: id };
+    if (beforeUid !== null && Number.isFinite(beforeUid)) {
+      cachedFilter.uid = { $lt: beforeUid };
+    }
+    const cachedRows = await col.find(cachedFilter, {
+      sort: { uid: -1 },
+      limit: chunkSize + 1,
+      projection: MESSAGE_SUMMARY_PROJECTION,
+    });
+    const accountMap = await getAccountMap();
+
+    if (cachedRows.length >= chunkSize) {
+      const items = cachedRows.slice(0, chunkSize);
+      const totalCached = await col.countDocuments({ type: 'message', accountId: id });
+      const serverMore = Number(account.totalMessages || 0) > totalCached;
+      return res.json({
+        ok: true,
+        source: 'cache',
+        messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
+        hasMore: cachedRows.length > chunkSize || serverMore,
+      });
+    }
+
+    if (syncInFlight.has(id)) {
+      return res.status(429).json({ ok: false, error: 'A sync is already running for this account. Please wait a moment.' });
+    }
+
+    syncInFlight.add(id);
+    io.to('admin').emit('sync:start', { accountId: id, email: account.email, scope: 'history' });
+    try {
+      const result = await fetchMessagesFromImap(account, { beforeUid, limit: chunkSize });
+      await upsertParsedMessages(account, result.messages);
+      await col.updateOne(
+        { _id: `account:${id}` },
+        {
+          $set: {
+            status: 'synced',
+            lastSyncedAt: new Date().toISOString(),
+            lastError: null,
+            totalMessages: result.totalMessages,
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      );
+      invalidateDataCaches();
+
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('sync:complete', {
+        accountId: id,
+        email: account.email,
+        scope: 'history',
+        loadedCount: result.messages.length,
+        hasMoreOnServer: result.hasMoreOnServer,
+        accounts,
+      });
+
+      const finalRows = await col.find(cachedFilter, {
+        sort: { uid: -1 },
+        limit: chunkSize + 1,
+        projection: MESSAGE_SUMMARY_PROJECTION,
+      });
+      const items = finalRows.slice(0, chunkSize);
+
+      return res.json({
+        ok: true,
+        source: 'imap',
+        messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
+        hasMore: finalRows.length > chunkSize || result.hasMoreOnServer,
+        accounts,
+      });
+    } catch (err) {
+      const error = formatImapError(err);
+      io.to('admin').emit('sync:error', { accountId: id, email: account.email, error });
+      const items = cachedRows.slice(0, chunkSize);
+      return res.status(items.length > 0 ? 200 : 502).json({
+        ok: items.length > 0,
+        source: 'cache',
+        error,
+        messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
+        hasMore: cachedRows.length > chunkSize,
+      });
+    } finally {
+      syncInFlight.delete(id);
+    }
+  });
+
+  // --- All Mails (Indexed per-account latest 3 query, skips body/HTML!) ---
+  app.get('/api/mails/all', requireAuth, async (req, res) => {
+    const perAccount = Math.min(Math.max(Number(req.query.perAccount) || 3, 1), 10);
+    const filter = String(req.query.filter || 'all');
+
+    const accounts = await getAccountsWithCounts();
+    const accountMap = new Map(
+      accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
+    );
+
+    const perAccountLists = await Promise.all(
+      accounts.map((acc) => {
+        const dbFilter = { type: 'message', accountId: acc.id };
+        if (filter === 'unread') dbFilter.seen = false;
+        else if (filter === 'starred') dbFilter.flagged = true;
+        return col.find(dbFilter, {
+          sort: { timestamp: -1 },
+          limit: perAccount,
+          projection: MESSAGE_SUMMARY_PROJECTION,
+        });
+      }),
+    );
+
+    const merged = mergeLatestPerAccount(perAccountLists.flat(), perAccount);
+
+    res.json({
+      messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
+      accounts,
+      perAccount,
+    });
+  });
+
+  app.post('/api/mails/refresh-all', requireAuth, async (_req, res) => {
+    const accountsRaw = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
+    const results = [];
+    for (let i = 0; i < accountsRaw.length; i++) {
+      const acc = accountsRaw[i];
+      io.to('admin').emit('sync:progress', {
+        current: i + 1,
+        total: accountsRaw.length,
+        email: acc.email,
+        accountId: acc.id,
+      });
+      const r = await syncAccountLatest(acc, 3);
+      results.push({ accountId: acc.id, email: acc.email, ...r });
+      // Small stagger between accounts to avoid hitting Gmail IMAP burst throttling
+      if (i < accountsRaw.length - 1 && !r.cached && !r.skipped) {
+        await sleep(REFRESH_ALL_STAGGER_MS);
+      }
+    }
+
+    const accounts = await getAccountsWithCounts(true);
+    const accountMap = new Map(
+      accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
+    );
+    const perAccountLists = await Promise.all(
+      accounts.map((acc) =>
+        col.find(
+          { type: 'message', accountId: acc.id },
+          { sort: { timestamp: -1 }, limit: 3, projection: MESSAGE_SUMMARY_PROJECTION },
+        ),
+      ),
+    );
+    const merged = mergeLatestPerAccount(perAccountLists.flat(), 3);
+
+    res.json({
+      ok: true,
+      results,
+      accounts,
+      messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
+    });
+  });
+
+  // --- Full Message Reader & Actions ---
+  app.get('/api/messages/:id', requireAuth, async (req, res) => {
+    const msgId = String(req.params.id || '');
+    const msg = await col.findOne({ _id: msgId, type: 'message' });
+    if (!msg) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    const accountMap = await getAccountMap();
+    const summary = sanitizeMessageSummary(msg, accountMap);
+    res.json({
+      message: {
+        ...summary,
+        to: msg.to || summary.accountEmail,
+        text: msg.text || '',
+        htmlSafe: msg.htmlSafe || '',
+        attachmentsMeta: Array.isArray(msg.attachmentsMeta) ? msg.attachmentsMeta : [],
+      },
+    });
+  });
+
+  app.patch('/api/messages/:id', requireAuth, async (req, res) => {
+    const msgId = String(req.params.id || '');
+    const existing = await col.findOne({ _id: msgId, type: 'message' }, { projection: MESSAGE_SUMMARY_PROJECTION });
+    if (!existing) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+
+    const updates = { updatedAt: new Date().toISOString() };
+    if (typeof req.body.seen === 'boolean') {
+      updates.seen = req.body.seen;
+      updates.userModifiedSeen = true;
+    }
+    if (typeof req.body.flagged === 'boolean') {
+      updates.flagged = req.body.flagged;
+      updates.userModifiedFlagged = true;
+    }
+
+    await col.updateOne({ _id: msgId }, { $set: updates });
+    invalidateDataCaches();
+
+    const next = await col.findOne({ _id: msgId }, { projection: MESSAGE_SUMMARY_PROJECTION });
+    const accountMap = await getAccountMap();
+    const summary = sanitizeMessageSummary(next, accountMap);
+    const accounts = await getAccountsWithCounts(true);
+
+    io.to('admin').emit('message:patched', { message: summary, accounts });
+    res.json({ ok: true, message: summary, accounts });
+  });
+
+  app.delete('/api/messages/:id', requireAuth, async (req, res) => {
+    const msgId = String(req.params.id || '');
+    await col.deleteOne({ _id: msgId, type: 'message' });
+    invalidateDataCaches();
+    const accounts = await getAccountsWithCounts(true);
+    io.to('admin').emit('message:deleted', { messageId: msgId, accounts });
+    res.json({ ok: true, accounts });
+  });
+
+  // --- Search (Bounded summary projection + cooldown on live IMAP search) ---
+  app.get('/api/search', requireAuth, async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 120);
+    const accountId = String(req.query.accountId || '').trim();
+    const live = req.query.live === '1';
+
+    if (!q) {
+      return res.json({ messages: [], query: '', source: 'cache' });
+    }
+
+    const filter = accountId && accountId !== 'all'
+      ? { type: 'message', accountId }
+      : { type: 'message' };
+
+    let liveErrors = [];
+
+    if (live) {
+      const targetAccounts = accountId && accountId !== 'all'
+        ? await col.find({ type: 'account', id: accountId })
+        : await col.find({ type: 'account' });
+
+      for (const acc of targetAccounts) {
+        const lastSearch = lastLiveSearchAt.get(acc.id) || 0;
+        if (Date.now() - lastSearch < LIVE_SEARCH_COOLDOWN_MS) {
+          liveErrors.push({ email: acc.email, error: 'Live search cooldown active — showing cached matches.' });
+          continue;
+        }
+        lastLiveSearchAt.set(acc.id, Date.now());
+        try {
+          const remote = await searchMessagesOnImap(acc, q, 15);
+          await upsertParsedMessages(acc, remote);
+        } catch (err) {
+          liveErrors.push({ email: acc.email, error: formatImapError(err) });
+        }
+        await sleep(250);
+      }
+      invalidateDataCaches();
+    }
+
+    // Bounded scan using summary projection (skips heavy HTML payload)
+    const pool = await col.find(filter, {
+      sort: { timestamp: -1 },
+      limit: 300,
+      projection: { htmlSafe: 0 },
+    });
+
+    const matched = pool
+      .filter((m) => matchesSearchQuery(m, q))
+      .slice(0, 60);
+
+    const accountMap = await getAccountMap();
+    res.json({
+      query: q,
+      source: live ? 'imap+cache' : 'cache',
+      liveErrors,
+      messages: matched.map((m) => sanitizeMessageSummary(m, accountMap)),
+    });
+  });
+
+  // --- Cached Indexed Stats (never pulls full message bodies from Atlas M0) ---
+  app.get('/api/stats', requireAuth, async (_req, res) => {
+    const now = Date.now();
+    if (statsCache.data && statsCache.expiresAt > now) {
+      return res.json(statsCache.data);
+    }
+
+    const accounts = await getAccountsWithCounts();
+    const [messageCount, unreadCount, starredCount] = await Promise.all([
+      col.countDocuments({ type: 'message' }),
+      col.countDocuments({ type: 'message', seen: false }),
+      col.countDocuments({ type: 'message', flagged: true }),
+    ]);
+    const latestSync = accounts
+      .map((a) => a.lastSyncedAt)
+      .filter(Boolean)
+      .sort()
+      .pop() || null;
+
+    const payload = {
+      accountCount: accounts.length,
+      messageCount,
+      unreadCount,
+      starredCount,
+      lastSyncedAt: latestSync,
+      dbMode: db.mode,
+      collectionName: db.collectionName,
+      hasPersistentKey: isPersistentCredentialsKeySet(),
+      syncCooldownSec: Math.round(SYNC_COOLDOWN_MS / 1000),
+      maxCachedPerAccount: MAX_CACHED_MESSAGES_PER_ACCOUNT,
+    };
+    statsCache = { data: payload, expiresAt: now + STATS_CACHE_TTL_MS };
+    res.json(payload);
+  });
+
+  // Custom 404 handler (JSON for API routes, glassy pixel-cat page for browser routes)
+  app.use((req, res) => {
+    const cleanPath = String(req.path || '/').slice(0, 120);
+    if (cleanPath.startsWith('/api/')) {
+      return res.status(404).json({ error: 'API endpoint not found.' });
+    }
+    return res.status(404).render('404', {
+      title: '404 — Page Not Found | MailPulse',
+      description: 'The requested page could not be found on MailPulse.',
+      requestedPath: cleanPath,
+      initialAuthStateJson: serializeJsonForScript({}),
+    });
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`MailPulse server listening on http://${HOST}:${PORT} (db: ${db.mode})`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start MailPulse server:', err);
+  process.exit(1);
+});

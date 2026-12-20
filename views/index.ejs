@@ -1,0 +1,963 @@
+<%- include('partials/head', { title, description, initialAuthState, initialAuthStateJson }) %>
+
+<div x-data="mailPulseApp()" x-init="init()" class="relative z-10 min-h-[100dvh]">
+  <!-- Live Toast Notifications (anchored safely away from desktop header and mobile bottom navbar) -->
+  <div class="pointer-events-none fixed right-4 bottom-[76px] z-[80] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 lg:bottom-5" aria-live="polite">
+    <template x-for="toast in toasts" :key="toast.id">
+      <div
+        x-transition.opacity.duration.180ms
+        class="glass-panel pointer-events-auto flex items-start gap-3 rounded-xl px-4 py-3 text-sm"
+        :class="{
+          'border-emerald-400/35 text-emerald-100': toast.type === 'success',
+          'border-rose-400/35 text-rose-100': toast.type === 'error',
+          'border-cyan-400/35 text-cyan-100': toast.type === 'info'
+        }"
+      >
+        <div class="min-w-0 flex-1">
+          <p class="font-medium leading-snug" x-text="toast.message"></p>
+        </div>
+        <button type="button" @click="dismissToast(toast.id)" aria-label="Dismiss notification" class="text-slate-400 hover:text-slate-100">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </template>
+  </div>
+
+  <!-- Silent Session Restore Check -->
+  <div
+    x-show="authChecking"
+    x-cloak
+    class="flex min-h-[100dvh] w-full items-center justify-center"
+  >
+    <div class="glass-panel flex items-center gap-3 rounded-2xl px-6 py-4 text-sm text-slate-200">
+      <svg class="h-4 w-4 animate-spin text-cyan-300" fill="none" viewBox="0 0 24 24">
+        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+      </svg>
+      <span>Restoring session…</span>
+    </div>
+  </div>
+
+  <!-- AUTH SCREEN (First-Run Admin Setup OR Login) -->
+  <section
+    x-show="!authenticated && !authChecking"
+    x-cloak
+    class="flex min-h-[100dvh] w-full flex-col items-center justify-between px-4 py-8 sm:px-6 lg:px-10"
+  >
+    <div class="my-auto grid w-full max-w-5xl grid-cols-1 items-stretch gap-8 lg:grid-cols-12">
+      <!-- Left atmospheric intro (desktop & laptop) -->
+      <div class="hidden flex-col justify-between py-6 lg:col-span-6 lg:flex">
+        <div>
+          <div class="inline-flex flex-wrap items-center gap-3">
+            <div class="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 text-slate-950 shadow-lg shadow-cyan-500/25">
+              <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 8l9 6 9-6M5 19h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/>
+              </svg>
+            </div>
+            <span class="font-display text-xl font-bold tracking-tight text-white">MailPulse</span>
+            <a
+              href="https://github.com/DevEch0/mailpulse"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Official MailPulse repository on GitHub"
+              aria-label="Official MailPulse repository on GitHub (github.com/DevEch0/mailpulse)"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.07] px-2.5 py-1 text-xs font-mono text-slate-300 transition-colors hover:border-cyan-400/40 hover:bg-white/[0.08] hover:text-cyan-200"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+              <span>github.com/DevEch0/mailpulse</span>
+            </a>
+          </div>
+
+          <h1 class="mt-10 font-display text-4xl font-bold leading-[1.12] tracking-tight text-white xl:text-5xl">
+            Every Gmail inbox, synced in one glass workspace.
+          </h1>
+          <p class="mt-5 max-w-md text-base leading-relaxed text-slate-300">
+            Save Gmail App Passwords securely, inspect the latest 3 emails per mailbox, scroll up for 10-message history chunks, search across accounts, and copy OTP codes in one tap.
+          </p>
+        </div>
+
+        <div class="mt-10 grid grid-cols-2 gap-6 border-t border-white/10 pt-6 text-sm">
+          <div>
+            <p class="font-display font-semibold text-cyan-300">Live IMAP & Mailparser</p>
+            <p class="mt-1 text-slate-300">Encrypted credentials with instant Socket.IO sync updates.</p>
+          </div>
+          <div>
+            <p class="font-display font-semibold text-indigo-300">Single-Collection Store</p>
+            <p class="mt-1 text-slate-300">Clean JSON documents designed for MongoDB.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Login / Setup Card -->
+      <div class="flex items-center lg:col-span-6">
+        <div class="glass-panel w-full rounded-3xl p-6 sm:p-8 lg:p-10">
+          <!-- Mobile brand header -->
+          <div class="mb-6 flex items-center justify-between gap-2 lg:hidden">
+            <div class="flex items-center gap-2.5">
+              <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 text-slate-950">
+                <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 8l9 6 9-6M5 19h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/>
+                </svg>
+              </div>
+              <span class="font-display text-lg font-bold text-white">MailPulse</span>
+            </div>
+            <a
+              href="https://github.com/DevEch0/mailpulse"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="github.com/DevEch0/mailpulse"
+              aria-label="Official MailPulse GitHub repository"
+              class="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-white/[0.07] px-2 py-1 text-[11px] font-mono text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+              <span>GitHub</span>
+            </a>
+          </div>
+
+          <h2 class="font-display text-2xl font-bold tracking-tight text-white" x-text="setupRequired ? 'Create Admin Account' : 'Admin Sign In'"></h2>
+          <p class="mt-2 text-sm text-slate-300" x-text="setupRequired ? 'First-time setup: choose your Admin ID and password to lock this dashboard.' : 'Enter your Admin ID and password to open your mailbox hub.'"></p>
+
+          <div x-show="authError" x-cloak class="mt-5 rounded-xl border border-rose-400/30 bg-rose-500/12 px-4 py-3 text-sm text-rose-200" role="alert" x-text="authError"></div>
+
+          <!-- First-run Setup Form -->
+          <form x-show="setupRequired" @submit.prevent="submitSetup()" class="mt-6 space-y-4">
+            <div>
+              <label for="setup-id" class="mb-1.5 block text-xs font-medium text-slate-300">Admin ID</label>
+              <input
+                id="setup-id"
+                type="text"
+                required
+                minlength="3"
+                maxlength="48"
+                autocomplete="username"
+                placeholder="admin"
+                x-model="authForm.adminId"
+                class="glass-input min-h-[46px] w-full rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-400"
+              />
+            </div>
+            <div>
+              <label for="setup-pass" class="mb-1.5 block text-xs font-medium text-slate-300">Password</label>
+              <input
+                id="setup-pass"
+                type="password"
+                required
+                minlength="6"
+                autocomplete="new-password"
+                placeholder="At least 6 characters"
+                x-model="authForm.password"
+                class="glass-input min-h-[46px] w-full rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-400"
+              />
+            </div>
+            <div>
+              <label for="setup-confirm" class="mb-1.5 block text-xs font-medium text-slate-300">Confirm Password</label>
+              <input
+                id="setup-confirm"
+                type="password"
+                required
+                minlength="6"
+                autocomplete="new-password"
+                placeholder="Repeat password"
+                x-model="authForm.confirmPassword"
+                class="glass-input min-h-[46px] w-full rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-400"
+              />
+            </div>
+            <button type="submit" :disabled="authBusy" class="btn-luminous mt-2 min-h-[48px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60">
+              <span x-text="authBusy ? 'Setting up…' : 'Create Admin & Enter Dashboard'"></span>
+            </button>
+          </form>
+
+          <!-- Standard Login Form -->
+          <form x-show="!setupRequired" @submit.prevent="submitLogin()" class="mt-6 space-y-4">
+            <div>
+              <label for="login-id" class="mb-1.5 block text-xs font-medium text-slate-300">Admin ID</label>
+              <input
+                id="login-id"
+                type="text"
+                required
+                autocomplete="username"
+                placeholder="Enter Admin ID"
+                x-model="authForm.adminId"
+                class="glass-input min-h-[46px] w-full rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-400"
+              />
+            </div>
+            <div>
+              <label for="login-pass" class="mb-1.5 block text-xs font-medium text-slate-300">Password</label>
+              <input
+                id="login-pass"
+                type="password"
+                required
+                autocomplete="current-password"
+                placeholder="Enter password"
+                x-model="authForm.password"
+                class="glass-input min-h-[46px] w-full rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-400"
+              />
+            </div>
+            <button type="submit" :disabled="authBusy" class="btn-luminous mt-2 min-h-[48px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60">
+              <span x-text="authBusy ? 'Signing in…' : 'Sign In to Dashboard'"></span>
+            </button>
+          </form>
+
+          <p class="mt-6 text-center text-xs text-slate-300">
+            Stays signed in via rotating HttpOnly refresh cookie (30 days).
+            <span x-show="setupRequired">· Configure <code class="font-mono text-white">ADMIN_PASSWORD</code> in secrets for fixed credentials.</span>
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <footer class="mt-8 w-full max-w-5xl border-t border-white/14 pt-5 text-center text-xs text-slate-300">
+      <span>Developer: </span>
+      <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-medium text-cyan-300 hover:text-cyan-200 hover:underline underline-offset-2">DevEch0</a>
+      <span class="text-slate-300"> ( </span>
+      <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-300 hover:text-cyan-200 hover:underline underline-offset-2">github.com/DevEch0</a>
+      <span class="text-slate-300"> )</span>
+    </footer>
+  </section>
+
+  <!-- AUTHENTICATED DASHBOARD SHELL -->
+  <div x-show="authenticated" x-cloak class="flex min-h-[100dvh] w-full">
+    <!-- Mobile/Tablet Accounts Drawer Backdrop -->
+    <div
+      x-show="mobileDrawerOpen"
+      x-transition.opacity.duration.150ms
+      @click="mobileDrawerOpen = false"
+      class="fixed inset-0 z-40 bg-black/65 backdrop-blur-sm lg:hidden"
+    ></div>
+
+    <!-- LEFT GLASS SIDEBAR (Persistent on lg+, Slide-over drawer on mobile/tablet) -->
+    <aside
+      class="glass-panel fixed inset-y-0 left-0 z-50 flex w-[280px] shrink-0 flex-col border-y-0 border-l-0 transition-transform duration-200 ease-out lg:static lg:translate-x-0 lg:w-[272px] lg:border-r lg:border-white/10"
+      :class="mobileDrawerOpen ? 'translate-x-0' : '-translate-x-full'"
+      aria-label="Mailboxes and navigation"
+    >
+      <!-- Sidebar Top Brand -->
+      <div class="flex h-16 items-center justify-between gap-2 border-b border-white/10 px-4">
+        <a href="#top" @click.prevent="selectAllMails()" class="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+          <div class="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400 to-indigo-500 text-slate-950 shadow-md shadow-cyan-500/25">
+            <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 8l9 6 9-6M5 19h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/>
+            </svg>
+          </div>
+          <span class="font-display text-lg font-bold tracking-tight text-white">MailPulse</span>
+        </a>
+        <div class="flex items-center gap-1">
+          <a
+            href="https://github.com/DevEch0/mailpulse"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="github.com/DevEch0/mailpulse"
+            aria-label="Official MailPulse repository on GitHub (github.com/DevEch0/mailpulse)"
+            class="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/10 hover:text-cyan-300"
+          >
+            <svg class="h-4.5 w-4.5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+          </a>
+          <button
+            type="button"
+            @click="mobileDrawerOpen = false"
+            aria-label="Close navigation menu"
+            class="flex h-10 w-10 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white lg:hidden"
+          >
+            <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Primary Add Button -->
+      <div class="p-4 pb-3">
+        <button
+          type="button"
+          @click="openAddAccountModal(); mobileDrawerOpen = false"
+          class="btn-luminous flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold whitespace-nowrap"
+        >
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/></svg>
+          <span>Add Gmail Account</span>
+        </button>
+      </div>
+
+      <!-- Navigation List -->
+      <nav class="custom-scroll flex-1 overflow-y-auto px-3 pb-4">
+        <div class="space-y-1">
+          <button
+            type="button"
+            @click="selectAllMails(); mobileDrawerOpen = false"
+            class="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition-colors"
+            :class="activeView === 'all' ? 'bg-cyan-400/15 text-cyan-200 ring-1 ring-inset ring-cyan-400/30' : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'"
+          >
+            <span class="flex items-center gap-2.5 truncate">
+              <svg class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.85" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z"/>
+              </svg>
+              <span class="truncate">All Mails</span>
+            </span>
+            <span class="font-mono text-xs tabular-nums text-slate-200" x-text="stats.unreadCount"></span>
+          </button>
+        </div>
+
+        <div class="mt-5 flex items-center justify-between px-3 pb-2">
+          <span class="text-xs font-medium text-slate-300">Saved Accounts</span>
+          <span class="font-mono text-xs tabular-nums text-slate-300" x-text="accounts.length"></span>
+        </div>
+
+        <div x-show="accounts.length === 0" class="rounded-xl border border-dashed border-white/20 px-3.5 py-4 text-center text-xs text-slate-300">
+          No Gmail accounts added yet.
+        </div>
+
+        <ul class="space-y-1">
+          <template x-for="acc in accounts" :key="acc.id">
+            <li
+              class="group flex items-center gap-1 rounded-xl transition-colors"
+              :class="activeView === 'account' && activeAccountId === acc.id ? 'bg-cyan-400/15 ring-1 ring-inset ring-cyan-400/30' : 'hover:bg-white/[0.06]'"
+            >
+              <button
+                type="button"
+                @click="selectAccount(acc.id); mobileDrawerOpen = false"
+                class="flex min-h-[48px] min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left"
+              >
+                <span class="h-2.5 w-2.5 shrink-0 rounded-full" :style="`background-color: ${acc.color}`"></span>
+                <span class="min-w-0 flex-1">
+                  <span class="block truncate text-sm font-medium" :class="activeView === 'account' && activeAccountId === acc.id ? 'text-white' : 'text-slate-200'" x-text="acc.label"></span>
+                  <span class="block truncate font-mono text-[11px] text-slate-300" x-text="acc.email"></span>
+                </span>
+                <span
+                  x-show="acc.status === 'error'"
+                  class="text-[11px] font-medium text-rose-300 shrink-0"
+                  title="Sync error — check app password"
+                >!</span>
+                <span
+                  x-show="acc.unreadCount > 0"
+                  class="font-mono text-xs tabular-nums text-cyan-300 shrink-0"
+                  x-text="acc.unreadCount"
+                ></span>
+              </button>
+              <button
+                type="button"
+                @click="openEditAccountModal(acc); mobileDrawerOpen = false"
+                :aria-label="'Edit ' + acc.email"
+                class="mr-1.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-cyan-200 lg:opacity-70 lg:group-hover:opacity-100"
+              >
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125"/>
+                </svg>
+              </button>
+            </li>
+          </template>
+        </ul>
+      </nav>
+
+      <!-- Sidebar Footer -->
+      <div class="border-t border-white/14 p-3 space-y-2">
+        <div class="flex flex-col gap-0.5 px-2.5 text-xs text-slate-200">
+          <span class="flex items-center gap-2">
+            <span class="h-2 w-2 rounded-full shrink-0" :class="socketConnected ? 'bg-emerald-400' : 'bg-amber-400'"></span>
+            <span class="truncate" x-text="socketConnected ? 'Live sync ready' : 'Reconnecting…'"></span>
+          </span>
+          <span class="font-mono text-[11px] text-slate-300 truncate" :title="adminId" x-text="adminId"></span>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            @click="settingsModalOpen = true; mobileDrawerOpen = false"
+            class="btn-glass min-h-[40px] rounded-xl px-3 py-2 text-xs font-medium whitespace-nowrap"
+          >
+            Settings
+          </button>
+          <button
+            type="button"
+            @click="logout()"
+            class="btn-glass min-h-[40px] rounded-xl px-3 py-2 text-xs font-medium text-rose-200 hover:border-rose-400/30 hover:bg-rose-500/15 hover:text-rose-100 whitespace-nowrap"
+          >
+            Sign Out
+          </button>
+        </div>
+        <div class="px-2 pt-1 text-center text-[11px] leading-snug text-slate-300">
+          <div>
+            Developer:
+            <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="text-slate-300 hover:text-cyan-300 hover:underline underline-offset-2">DevEch0</a>
+          </div>
+          <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-mono text-[10px] hover:text-cyan-300 hover:underline underline-offset-2">github.com/DevEch0</a>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE AREA -->
+    <div class="flex min-w-0 flex-1 flex-col">
+      <!-- Top Header Bar (56px on mobile, 64px on desktop — clean single row) -->
+      <header class="glass-bar sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b px-3 sm:h-16 sm:px-5">
+        <div class="flex min-w-0 items-center gap-2.5">
+          <button
+            type="button"
+            @click="mobileDrawerOpen = true"
+            aria-label="Open accounts menu"
+            class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-200 hover:bg-white/10 lg:hidden"
+          >
+            <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>
+          </button>
+          <h1 class="truncate font-display text-base font-semibold text-white sm:text-lg" x-text="activeHeaderTitle"></h1>
+        </div>
+
+        <!-- Desktop/Tablet Inline Search -->
+        <form @submit.prevent="runSearch(false)" class="hidden max-w-md flex-1 items-center gap-2 md:flex">
+          <div class="relative w-full">
+            <svg class="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/></svg>
+            <input
+              x-ref="searchInput"
+              type="search"
+              x-model="searchQuery"
+              @input.debounce.250ms="onSearchInput()"
+              placeholder="Search subjects, senders, text… (/)"
+              aria-label="Search emails"
+              class="glass-input h-10 w-full rounded-xl pl-10 pr-4 text-sm text-slate-100 placeholder-slate-400"
+            />
+          </div>
+        </form>
+
+        <!-- Primary Action Zone -->
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            @click="refreshCurrentView()"
+            :disabled="isSyncing"
+            aria-label="Refresh emails"
+            class="btn-glass flex min-h-[42px] min-w-[42px] items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-medium whitespace-nowrap disabled:opacity-60"
+          >
+            <svg class="h-4 w-4 shrink-0" :class="isSyncing ? 'animate-spin text-cyan-300' : ''" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"/>
+            </svg>
+            <span class="hidden sm:inline" x-text="isSyncing ? 'Syncing…' : (activeView === 'all' ? 'Refresh All' : 'Refresh')"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Mobile Search Expandable Strip -->
+      <div x-show="mobileSearchOpen" x-cloak class="glass-bar border-b px-3 py-2.5 md:hidden">
+        <form @submit.prevent="runSearch(false)" class="flex items-center gap-2">
+          <input
+            x-ref="mobileSearchInput"
+            type="search"
+            x-model="searchQuery"
+            @input.debounce.250ms="onSearchInput()"
+            placeholder="Search emails…"
+            aria-label="Search emails on mobile"
+            class="glass-input min-h-[44px] flex-1 rounded-xl px-3.5 text-sm text-white placeholder-slate-400"
+          />
+          <button
+            type="button"
+            x-show="searchQuery"
+            @click="clearSearch()"
+            class="btn-glass min-h-[44px] rounded-xl px-3 text-xs font-medium"
+          >Clear</button>
+        </form>
+      </div>
+
+      <!-- Content Split: Message Feed + Reader Pane -->
+      <div class="flex min-h-0 flex-1 overflow-hidden">
+        <!-- Center Mail Feed Column -->
+        <main class="flex min-w-0 flex-1 flex-col pb-[68px] md:pb-[68px] lg:pb-0">
+          <!-- Toolbar: Segmented Filters + Real Stats -->
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/14 px-4 py-3 sm:px-6">
+            <div class="inline-flex items-center gap-1 rounded-xl bg-white/[0.07] p-1 border border-white/14" role="tablist" aria-label="Filter emails">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="(filterMode === 'all').toString()"
+                @click="setFilter('all')"
+                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                :class="filterMode === 'all' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
+              >All</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="(filterMode === 'unread').toString()"
+                @click="setFilter('unread')"
+                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                :class="filterMode === 'unread' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
+              >Unread</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="(filterMode === 'starred').toString()"
+                @click="setFilter('starred')"
+                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                :class="filterMode === 'starred' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
+              >Starred</button>
+            </div>
+
+            <div class="flex items-center gap-3 text-xs text-slate-300 tabular-nums">
+              <span><span class="font-mono text-slate-200" x-text="stats.accountCount"></span> <span x-text="stats.accountCount === 1 ? 'account' : 'accounts'"></span></span>
+              <span aria-hidden="true">·</span>
+              <span><span class="font-mono text-slate-200" x-text="stats.messageCount"></span> indexed</span>
+              <span x-show="stats.lastSyncedAt" class="hidden sm:inline">
+                <span aria-hidden="true">·</span>
+                <span class="ml-3">Synced <span class="font-mono text-slate-300" x-text="formatRelativeTime(stats.lastSyncedAt)"></span></span>
+              </span>
+            </div>
+          </div>
+
+          <!-- Account Banner (Error or Quick Edit/Test controls when viewing single account) -->
+          <div
+            x-show="activeView === 'account' && currentAccount"
+            class="flex flex-wrap items-center justify-between gap-3 border-b border-white/14 bg-white/[0.05] px-4 py-2.5 text-xs sm:px-6"
+          >
+            <div class="flex min-w-0 items-center gap-2 text-slate-300">
+              <span class="h-2 w-2 shrink-0 rounded-full" :style="`background-color: ${currentAccount?.color || '#22d3ee'}`"></span>
+              <span class="truncate font-mono text-slate-200" x-text="currentAccount?.email"></span>
+              <span aria-hidden="true" class="text-slate-400">·</span>
+              <span class="whitespace-nowrap text-slate-300" x-text="currentAccount?.lastSyncedAt ? 'Synced ' + formatRelativeTime(currentAccount.lastSyncedAt) : 'Not synced yet'"></span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                @click="testConnection(currentAccount.id)"
+                class="btn-glass min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap"
+              >Test IMAP</button>
+              <button
+                type="button"
+                @click="openEditAccountModal(currentAccount)"
+                class="btn-glass min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium text-cyan-200 whitespace-nowrap"
+              >Edit Password</button>
+            </div>
+          </div>
+
+          <!-- Live Search Context Bar -->
+          <div
+            x-show="searchActive"
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-400/20 bg-cyan-400/[0.06] px-4 py-2.5 text-xs sm:px-6"
+          >
+            <p class="text-cyan-100">
+              Showing results for "<span class="font-medium text-white" x-text="searchQuery"></span>"
+              <span class="text-slate-300">· <span class="font-mono tabular-nums text-white" x-text="displayedMessages.length"></span> found</span>
+            </p>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                @click="runSearch(true)"
+                :disabled="searchLoading"
+                class="btn-glass min-h-[32px] rounded-lg px-2.5 py-1 text-xs font-medium text-cyan-200 whitespace-nowrap"
+              >Search IMAP Live</button>
+              <button
+                type="button"
+                @click="clearSearch()"
+                class="text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap px-2 py-1"
+              >Clear</button>
+            </div>
+          </div>
+
+          <!-- Sync Error Alert Banner -->
+          <div
+            x-show="feedError"
+            class="mx-4 mt-4 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-400/30 bg-rose-500/12 px-4 py-3 text-sm text-rose-100 sm:mx-6"
+            role="alert"
+          >
+            <p class="leading-snug flex-1 min-w-[200px]" x-text="feedError"></p>
+            <div class="flex items-center gap-2">
+              <button
+                x-show="activeView === 'account' && currentAccount"
+                type="button"
+                @click="openEditAccountModal(currentAccount)"
+                class="rounded-lg border border-rose-300/30 px-3 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-400/20 whitespace-nowrap"
+              >Update Password</button>
+              <button type="button" @click="feedError = ''" class="text-xs text-rose-300 hover:text-white">Dismiss</button>
+            </div>
+          </div>
+
+          <!-- Progress Banner when Refresh All runs -->
+          <div
+            x-show="syncProgress.active"
+            class="mx-4 mt-4 rounded-xl border border-cyan-400/25 bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-100 sm:mx-6"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate" x-text="`Syncing ${syncProgress.email} (${syncProgress.current}/${syncProgress.total})…`"></span>
+              <span class="font-mono tabular-nums" x-text="Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100) + '%'"></span>
+            </div>
+            <div class="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/10">
+              <div class="h-full bg-cyan-400 transition-all duration-200" :style="`width: ${Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100)}%`"></div>
+            </div>
+          </div>
+
+          <!-- SCROLLABLE FEED (Latest 3 shown immediately; scroll UP to load 10 older history chunks!) -->
+          <div
+            x-ref="feedScroll"
+            @scroll.passive="onFeedScroll($event)"
+            class="custom-scroll flex-1 overflow-y-auto px-4 py-4 sm:px-6 lg:max-h-[calc(100dvh-134px)]"
+          >
+            <!-- Top Scroll-Up 10-Chunk History Loader (shown in single-account mode once emails exist) -->
+            <div x-show="activeView === 'account' && currentAccount && !searchActive && displayedMessages.length > 0" class="mb-4">
+              <button
+                type="button"
+                @click="loadOlderHistory()"
+                :disabled="loadingHistory"
+                class="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.07] px-4 py-2.5 text-xs font-medium text-cyan-200 transition-colors hover:border-cyan-400/35 hover:bg-cyan-400/10 disabled:opacity-60"
+              >
+                <svg x-show="loadingHistory" class="h-4 w-4 animate-spin text-cyan-300" fill="none" viewBox="0 0 24 24">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+                </svg>
+                <span x-text="loadingHistory ? 'Loading 10 older emails…' : (hasMoreHistory ? 'Scroll up or click to load 10 older emails' : 'Check server for 10 older emails')"></span>
+              </button>
+            </div>
+
+            <!-- Loading Skeleton -->
+            <div x-show="loadingFeed && displayedMessages.length === 0" class="space-y-3">
+              <template x-for="n in 3" :key="n">
+                <div class="glass-panel animate-pulse rounded-2xl p-5">
+                  <div class="h-3 w-36 rounded bg-white/10"></div>
+                  <div class="mt-3 h-4 w-3/4 rounded bg-white/15"></div>
+                  <div class="mt-2 h-3 w-1/2 rounded bg-white/10"></div>
+                </div>
+              </template>
+            </div>
+
+            <!-- Empty State: No Accounts Added Yet -->
+            <div
+              x-show="!loadingFeed && accounts.length === 0"
+              class="glass-panel mx-auto mt-6 max-w-xl rounded-3xl p-6 text-center sm:p-8"
+            >
+              <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-cyan-400/15 text-cyan-300 ring-1 ring-inset ring-cyan-400/30">
+                <svg class="h-6 w-6" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75"/>
+                </svg>
+              </div>
+              <h2 class="mt-4 font-display text-xl font-semibold text-white">Add your first Gmail account</h2>
+              <p class="mt-2 text-sm leading-relaxed text-slate-400">
+                Save your Gmail address and 16-character Google App Password. MailPulse will fetch the latest 3 emails instantly and load older history in chunks of 10 as you scroll up.
+              </p>
+              <button
+                type="button"
+                @click="openAddAccountModal()"
+                class="btn-luminous mt-6 inline-flex min-h-[46px] items-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold"
+              >
+                Add Gmail Account
+              </button>
+
+              <div class="mt-6 grid grid-cols-1 gap-3 border-t border-white/10 pt-5 text-left text-xs text-slate-400 sm:grid-cols-3">
+                <div>
+                  <p class="font-medium text-slate-200">1. Enable 2-Step</p>
+                  <p class="mt-1">Turn on 2-Step Verification in your Google Account Security settings.</p>
+                </div>
+                <div>
+                  <p class="font-medium text-slate-200">2. Create App Password</p>
+                  <p class="mt-1">Generate a 16-character Mail password under App Passwords.</p>
+                </div>
+                <div>
+                  <p class="font-medium text-slate-200">3. Connect & Sync</p>
+                  <p class="mt-1">Paste it in MailPulse—it is encrypted on the server immediately.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Empty State: Accounts Exist, No Messages Fetched Yet -->
+            <div
+              x-show="!loadingFeed && accounts.length > 0 && displayedMessages.length === 0"
+              class="glass-panel mx-auto mt-6 max-w-md rounded-2xl p-6 text-center"
+            >
+              <h3 class="font-display text-base font-semibold text-white" x-text="searchActive ? 'No matching emails found' : 'No emails synced here yet'"></h3>
+              <p class="mt-2 text-sm text-slate-400" x-text="searchActive ? 'Try a different keyword or click Search IMAP Live above.' : (activeView === 'all' ? 'Click Refresh All to fetch the latest 3 emails from every saved account.' : 'Click Refresh to pull the latest 3 emails from Gmail IMAP.')"></p>
+              <button
+                x-show="!searchActive"
+                type="button"
+                @click="refreshCurrentView()"
+                :disabled="isSyncing"
+                class="btn-luminous mt-5 min-h-[44px] rounded-xl px-5 py-2 text-sm font-semibold disabled:opacity-60"
+              >
+                <span x-text="isSyncing ? 'Syncing…' : (activeView === 'all' ? 'Fetch Latest 3 From All' : 'Fetch Latest 3 Emails')"></span>
+              </button>
+            </div>
+
+            <!-- Message List -->
+            <div x-show="displayedMessages.length > 0" class="space-y-2.5">
+              <template x-for="msg in displayedMessages" :key="msg._id">
+                <article
+                  class="glass-card group rounded-2xl p-4 transition-all duration-150 cursor-pointer hover:border-cyan-400/50 hover:bg-slate-800/90"
+                  :class="{
+                    'border-cyan-400/65 ring-1 ring-cyan-400/25': selectedMessage && selectedMessage._id === msg._id,
+                    'border-l-2 border-l-cyan-400': !msg.seen && !(selectedMessage && selectedMessage._id === msg._id)
+                  }"
+                  @click="openMessage(msg)"
+                >
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0 flex-1">
+                      <!-- Quiet unboxed metadata line (zero pill boxes!) -->
+                      <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300">
+                        <span class="flex items-center gap-1.5 min-w-0">
+                          <span class="h-2 w-2 shrink-0 rounded-full" :style="`background-color: ${msg.accountColor}`"></span>
+                          <span class="truncate font-semibold text-slate-100" x-text="msg.fromName || msg.fromAddress"></span>
+                        </span>
+                        <template x-if="activeView === 'all'">
+                          <span class="flex items-center gap-2">
+                            <span aria-hidden="true" class="text-slate-400">·</span>
+                            <span class="truncate font-mono text-[11px] text-slate-300" x-text="msg.accountEmail"></span>
+                          </span>
+                        </template>
+                        <span aria-hidden="true" class="text-slate-400">·</span>
+                        <span class="font-mono text-[11px] tabular-nums text-slate-300 whitespace-nowrap" x-text="formatDateShort(msg.date)"></span>
+                        <template x-if="msg.hasAttachments">
+                          <span class="flex items-center gap-2">
+                            <span aria-hidden="true" class="text-slate-400">·</span>
+                            <span class="font-mono text-[11px] text-cyan-200" x-text="msg.attachmentCount + ' att.'"></span>
+                          </span>
+                        </template>
+                      </div>
+
+                      <!-- Title -->
+                      <h3
+                        class="mt-1.5 text-[15px] leading-snug"
+                        :class="msg.seen ? 'font-medium text-slate-100' : 'font-bold text-white'"
+                        x-text="msg.subject"
+                      ></h3>
+
+                      <!-- Snippet -->
+                      <p x-show="msg.snippet" class="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-slate-300" x-text="msg.snippet"></p>
+
+                      <!-- Detected OTP one-tap copy button -->
+                      <div x-show="msg.otpCodes && msg.otpCodes.length > 0" class="mt-2.5 flex flex-wrap items-center gap-2">
+                        <template x-for="code in msg.otpCodes" :key="code">
+                          <button
+                            type="button"
+                            @click.stop="copyCode(code)"
+                            class="inline-flex min-h-[30px] items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-400/12 px-2.5 py-1 font-mono text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+                          >
+                            <span x-text="'Copy code ' + code"></span>
+                          </button>
+                        </template>
+                      </div>
+                    </div>
+
+                    <!-- Quick Star Action -->
+                    <button
+                      type="button"
+                      @click.stop="toggleStar(msg)"
+                      :aria-label="msg.flagged ? 'Unstar email' : 'Star email'"
+                      class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors hover:bg-white/10"
+                      :class="msg.flagged ? 'text-amber-300' : 'text-slate-300 hover:text-amber-200'"
+                    >
+                      <svg class="h-4.5 w-4.5" :fill="msg.flagged ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/>
+                      </svg>
+                    </button>
+                  </div>
+                </article>
+              </template>
+            </div>
+          </div>
+
+          <footer class="mt-auto border-t border-white/14 px-4 py-4 text-center text-xs text-slate-300">
+            <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-center gap-x-3 gap-y-1">
+              <span>
+                Developer:
+                <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-medium text-cyan-300 hover:text-cyan-200 hover:underline underline-offset-2">DevEch0</a>
+                <span class="text-slate-300"> ( </span>
+                <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-300 hover:text-cyan-200 hover:underline underline-offset-2">github.com/DevEch0</a>
+                <span class="text-slate-300"> )</span>
+              </span>
+              <span class="hidden text-slate-400 sm:inline" aria-hidden="true">·</span>
+              <a
+                href="https://github.com/DevEch0/mailpulse"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1.5 font-mono text-slate-300 transition-colors hover:text-cyan-200"
+              >
+                <svg class="h-3.5 w-3.5 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+                <span>github.com/DevEch0/mailpulse</span>
+              </a>
+            </div>
+          </footer>
+        </main>
+
+        <!-- RIGHT GLASS READER PANE (Inline on xl+, Solid full-screen overlay above sidebar on mobile/tablet/laptop) -->
+        <aside
+          x-show="readerOpen && selectedMessage"
+          x-cloak
+          x-transition.opacity.duration.150ms
+          class="reader-surface fixed inset-0 z-[60] flex flex-col xl:static xl:z-auto xl:w-[460px] xl:shrink-0 xl:border-l xl:border-white/14 2xl:w-[540px]"
+          aria-label="Email reader"
+        >
+          <div class="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-white/14 bg-[#0b1222] px-4 sm:h-16 sm:px-5">
+            <button
+              type="button"
+              @click="closeReader()"
+              class="btn-glass flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium whitespace-nowrap"
+            >
+              <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5"/></svg>
+              <span>Back</span>
+            </button>
+
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                @click="toggleRead(selectedMessage)"
+                class="btn-glass min-h-[40px] rounded-xl px-3 py-1.5 text-xs font-medium whitespace-nowrap"
+                x-text="selectedMessage?.seen ? 'Mark Unread' : 'Mark Read'"
+              ></button>
+              <button
+                type="button"
+                @click="toggleStar(selectedMessage)"
+                :aria-label="selectedMessage?.flagged ? 'Unstar email' : 'Star email'"
+                class="btn-glass flex h-10 w-10 items-center justify-center rounded-xl"
+                :class="selectedMessage?.flagged ? 'text-amber-300 border-amber-400/35' : 'text-slate-300'"
+              >
+                <svg class="h-4 w-4" :fill="selectedMessage?.flagged ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/>
+                </svg>
+              </button>
+              <button
+                type="button"
+                @click="deleteMessage(selectedMessage)"
+                aria-label="Delete cached message"
+                class="btn-glass flex h-10 w-10 items-center justify-center rounded-xl text-rose-300 hover:border-rose-400/30 hover:bg-rose-500/15"
+              >
+                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="custom-scroll flex-1 overflow-y-auto p-4 sm:p-5">
+            <div x-show="loadingMessage" class="py-12 text-center text-sm text-slate-200">Loading full message…</div>
+
+            <template x-if="!loadingMessage && selectedMessage">
+              <div class="space-y-4">
+                <div class="space-y-3">
+                  <h2 class="font-display text-xl font-bold leading-snug text-white break-words" x-text="selectedMessage.subject"></h2>
+                  <div class="rounded-xl border border-white/14 bg-[#10192e] p-3.5 text-xs space-y-2">
+                    <div class="grid grid-cols-[44px_minmax(0,1fr)] items-start gap-2">
+                      <span class="font-medium text-slate-300">From</span>
+                      <span class="text-white font-medium break-words" x-text="(selectedMessage.fromName ? selectedMessage.fromName + ' ' : '') + '<' + selectedMessage.fromAddress + '>'"></span>
+                    </div>
+                    <div class="grid grid-cols-[44px_minmax(0,1fr)] items-start gap-2 border-t border-white/10 pt-2">
+                      <span class="font-medium text-slate-300">To</span>
+                      <span class="font-mono text-slate-100 break-all" x-text="selectedMessage.to || selectedMessage.accountEmail"></span>
+                    </div>
+                    <div class="grid grid-cols-[44px_minmax(0,1fr)] items-start gap-2 border-t border-white/10 pt-2">
+                      <span class="font-medium text-slate-300">Date</span>
+                      <span class="font-mono tabular-nums text-slate-100" x-text="formatDateFull(selectedMessage.date)"></span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- OTP Helper Card inside reader -->
+                <div x-show="selectedMessage.otpCodes && selectedMessage.otpCodes.length > 0" class="rounded-xl border border-amber-400/35 bg-amber-400/12 p-3.5">
+                  <p class="text-xs font-medium text-amber-200">Detected Verification Code</p>
+                  <div class="mt-2 flex flex-wrap gap-2">
+                    <template x-for="code in selectedMessage.otpCodes" :key="code">
+                      <button
+                        type="button"
+                        @click="copyCode(code)"
+                        class="rounded-lg bg-amber-300 px-3 py-1.5 font-mono text-sm font-semibold text-slate-950 hover:bg-amber-200"
+                        x-text="code + ' · Copy'"
+                      ></button>
+                    </template>
+                  </div>
+                </div>
+
+                <!-- HTML / Plain Text View Toggle -->
+                <div class="flex items-center justify-between border-t border-white/14 pt-3">
+                  <div class="inline-flex rounded-lg bg-white/[0.08] p-0.5 border border-white/14">
+                    <button
+                      type="button"
+                      @click="readerMode = 'html'"
+                      class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                      :class="readerMode === 'html' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-200 hover:text-white'"
+                    >Formatted</button>
+                    <button
+                      type="button"
+                      @click="readerMode = 'text'"
+                      class="rounded-md px-3 py-1.5 text-xs font-medium transition-colors"
+                      :class="readerMode === 'text' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-200 hover:text-white'"
+                    >Plain Text</button>
+                  </div>
+                </div>
+
+                <!-- Sandboxed safe HTML rendering -->
+                <div x-show="readerMode === 'html' && selectedMessage.htmlSafe" class="overflow-hidden rounded-xl border border-white/10 bg-white">
+                  <iframe
+                    title="Email content"
+                    sandbox=""
+                    referrerpolicy="no-referrer"
+                    class="h-[460px] w-full border-0 bg-white"
+                    :srcdoc="wrapEmailIframeHtml(selectedMessage.htmlSafe)"
+                  ></iframe>
+                </div>
+
+                <!-- Plain Text view -->
+                <pre
+                  x-show="readerMode === 'text' || !selectedMessage.htmlSafe"
+                  class="whitespace-pre-wrap break-words rounded-xl border border-white/10 bg-slate-950/70 p-4 font-sans text-sm leading-relaxed text-slate-200"
+                  x-text="selectedMessage.text || selectedMessage.snippet || '(Empty message body)'"
+                ></pre>
+
+                <!-- Attachments Metadata -->
+                <div x-show="selectedMessage.attachmentsMeta && selectedMessage.attachmentsMeta.length > 0" class="border-t border-white/10 pt-4">
+                  <p class="text-xs font-medium text-slate-300">Attachments (<span x-text="selectedMessage.attachmentsMeta.length"></span>)</p>
+                  <ul class="mt-2 space-y-1.5">
+                    <template x-for="att in selectedMessage.attachmentsMeta" :key="att.filename + att.size">
+                      <li class="flex items-center justify-between gap-3 rounded-lg border border-white/14 bg-white/[0.06] px-3 py-2 text-xs">
+                        <span class="truncate text-slate-200" x-text="att.filename"></span>
+                        <span class="font-mono tabular-nums text-slate-400 whitespace-nowrap" x-text="formatBytes(att.size)"></span>
+                      </li>
+                    </template>
+                  </ul>
+                </div>
+              </div>
+            </template>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- FIXED MOBILE BOTTOM NAVBAR (60px — total sticky top 56 + bottom 60 = 116px <= 15% of 844px) -->
+    <nav
+      class="glass-bar pb-safe fixed right-0 bottom-0 left-0 z-30 grid h-[60px] grid-cols-4 border-t lg:hidden"
+      aria-label="Mobile navigation"
+    >
+      <button
+        type="button"
+        @click="selectAllMails(); mobileSearchOpen = false; mobileDrawerOpen = false"
+        class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors"
+        :class="activeView === 'all' && !mobileSearchOpen && !mobileDrawerOpen ? 'text-cyan-300' : 'text-slate-300 hover:text-white'"
+      >
+        <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z"/>
+        </svg>
+        <span>All</span>
+      </button>
+
+      <button
+        type="button"
+        @click="mobileDrawerOpen = !mobileDrawerOpen; mobileSearchOpen = false"
+        class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors"
+        :class="mobileDrawerOpen || activeView === 'account' ? 'text-cyan-300' : 'text-slate-300 hover:text-white'"
+      >
+        <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15 19.128a9.38 9.38 0 0 0 2.625.372 9.337 9.337 0 0 0 4.121-.952 4.125 4.125 0 0 0-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 0 1 8.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0 1 11.964-3.07M12 6.375a3.375 3.375 0 1 1-6.75 0 3.375 3.375 0 0 1 6.75 0Zm8.25 2.25a2.625 2.625 0 1 1-5.25 0 2.625 2.625 0 0 1 5.25 0Z"/>
+        </svg>
+        <span>Accounts</span>
+      </button>
+
+      <button
+        type="button"
+        @click="toggleMobileSearch()"
+        class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors"
+        :class="mobileSearchOpen || searchActive ? 'text-cyan-300' : 'text-slate-300 hover:text-white'"
+      >
+        <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z"/>
+        </svg>
+        <span>Search</span>
+      </button>
+
+      <button
+        type="button"
+        @click="openAddAccountModal(); mobileDrawerOpen = false"
+        class="flex min-h-[44px] flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-300 hover:text-white active:text-cyan-300"
+      >
+        <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15"/>
+        </svg>
+        <span>Add</span>
+      </button>
+    </nav>
+  </div>
+
+  <%- include('partials/modals') %>
+</div>
+
+<%- include('partials/footer') %>

@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import cryptoLib from './crypto.js';
+import mailUtils from './mail-utils.js';
+import dbLib from './db.js';
+
+test('scrypt password hashing verifies matching password and rejects wrong password', () => {
+  const hash = cryptoLib.hashPassword('StrongPass!99');
+  assert.equal(cryptoLib.verifyPassword('StrongPass!99', hash), true);
+  assert.equal(cryptoLib.verifyPassword('WrongPass', hash), false);
+  assert.equal(cryptoLib.verifyPassword('StrongPass!99', 'invalid'), false);
+});
+
+test('AES-256-GCM encryptSecret / decryptSecret roundtrip and tamper rejection', () => {
+  const secret = 'abcd efgh ijkl mnop';
+  const encrypted = cryptoLib.encryptSecret(secret);
+  assert.notEqual(encrypted, secret);
+  assert.equal(cryptoLib.decryptSecret(encrypted), secret);
+
+  const parts = encrypted.split(':');
+  const tampered = `${parts[0]}:${parts[1]}:${parts[2].slice(0, -2)}00`;
+  assert.throws(() => cryptoLib.decryptSecret(tampered));
+});
+
+test('extractOtpCodes finds verification codes without false year matches', () => {
+  const codes1 = mailUtils.extractOtpCodes('Your login OTP', 'Use verification code 482910 to sign in before 2026.');
+  assert.deepEqual(codes1, ['482910']);
+
+  const codes2 = mailUtils.extractOtpCodes('Google Verification', 'G-774123 is your Google verification code.');
+  assert.ok(codes2.includes('G-774123') || codes2.includes('774123'));
+
+  const noCodes = mailUtils.extractOtpCodes('Annual summary 2026', 'Here is your newsletter for year 2026.');
+  assert.deepEqual(noCodes, []);
+});
+
+test('sanitizeEmailHtml strips scripts, event handlers, and javascript URLs', () => {
+  const dirty = '<p>Hello <a href="javascript:alert(1)" onclick="evil()">bad</a> <a href="https://example.com">ok</a><script>alert(2)</script><img src="x" onerror="alert(3)"></p>';
+  const clean = mailUtils.sanitizeEmailHtml(dirty);
+  assert.equal(clean.includes('<script'), false);
+  assert.equal(clean.includes('onclick'), false);
+  assert.equal(clean.includes('onerror'), false);
+  assert.equal(clean.includes('javascript:'), false);
+  assert.equal(clean.includes('https://example.com'), true);
+});
+
+test('sanitizeImapHost blocks IP literals, schemes, internal domains, and localhost', () => {
+  assert.equal(mailUtils.sanitizeImapHost('imap.gmail.com'), 'imap.gmail.com');
+  assert.equal(mailUtils.sanitizeImapHost('localhost'), null);
+  assert.equal(mailUtils.sanitizeImapHost('metadata.google.internal'), null);
+  assert.equal(mailUtils.sanitizeImapHost('127.0.0.1'), null);
+  assert.equal(mailUtils.sanitizeImapHost('http://imap.gmail.com'), null);
+});
+
+test('isPrivateOrReservedIp blocks loopback, RFC1918, metadata, and IPv6 internal ranges', () => {
+  assert.equal(mailUtils.isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('10.0.0.5'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('172.16.10.1'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('192.168.1.2'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('::1'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('::ffff:127.0.0.1'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('fd00::1'), true);
+  assert.equal(mailUtils.isPrivateOrReservedIp('142.250.190.108'), false);
+});
+
+test('serializeJsonForScript escapes script-breaking characters', () => {
+  const safe = mailUtils.serializeJsonForScript({ collectionName: 'a</script><script>alert(1)</script>' });
+  assert.equal(safe.includes('</script>'), false);
+  assert.equal(safe.includes('\\u003c/script\\u003e'), true);
+});
+
+test('normalizeAppPassword strips spaces and validates email addresses', () => {
+  assert.equal(mailUtils.normalizeAppPassword('ab cd ef gh ij kl mn op'), 'abcdefghijklmnop');
+  assert.equal(mailUtils.isValidEmail('user@gmail.com'), true);
+  assert.equal(mailUtils.isValidEmail('not-an-email'), false);
+});
+
+test('single-collection memory DB supports latest 3, 10-chunk scroll-up history, All Mails merge, and search', async () => {
+  const db = dbLib.createMemoryDatabase();
+  const col = db.collection;
+
+  // Insert 15 messages for acc_1 and 5 messages for acc_2 into ONE collection
+  for (let uid = 1; uid <= 15; uid++) {
+    await col.insertOne({
+      _id: `message:acc_1:${uid}`,
+      type: 'message',
+      accountId: 'acc_1',
+      accountEmail: 'first@gmail.com',
+      uid,
+      subject: uid === 7 ? 'Invoice from Stripe' : `First Msg ${uid}`,
+      fromAddress: 'sender@example.com',
+      timestamp: 1000 + uid * 10,
+      snippet: `Preview ${uid}`,
+    });
+  }
+  for (let uid = 1; uid <= 5; uid++) {
+    await col.insertOne({
+      _id: `message:acc_2:${uid}`,
+      type: 'message',
+      accountId: 'acc_2',
+      accountEmail: 'second@gmail.com',
+      uid,
+      subject: `Second Msg ${uid}`,
+      fromAddress: 'team@example.com',
+      timestamp: 1005 + uid * 10,
+      snippet: `Preview S${uid}`,
+    });
+  }
+
+  const acc1All = await col.find({ type: 'message', accountId: 'acc_1' });
+  const latest3 = mailUtils.paginateHistoryChunk(acc1All, { limit: 3 });
+  assert.deepEqual(latest3.items.map((m) => m.uid), [15, 14, 13]);
+  assert.equal(latest3.hasMore, true);
+  assert.equal(latest3.oldestUid, 13);
+
+  const older10 = mailUtils.paginateHistoryChunk(acc1All, { beforeUid: latest3.oldestUid, limit: 10 });
+  assert.equal(older10.items.length, 10);
+  assert.deepEqual(older10.items.map((m) => m.uid), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+  assert.equal(older10.hasMore, true);
+  assert.equal(older10.oldestUid, 3);
+
+  const tail = mailUtils.paginateHistoryChunk(acc1All, { beforeUid: older10.oldestUid, limit: 10 });
+  assert.deepEqual(tail.items.map((m) => m.uid), [2, 1]);
+  assert.equal(tail.hasMore, false);
+
+  const allDocs = await col.find({ type: 'message' });
+  const merged = mailUtils.mergeLatestPerAccount(allDocs, 3);
+  assert.equal(merged.length, 6);
+  assert.equal(merged.filter((m) => m.accountId === 'acc_1').length, 3);
+  assert.equal(merged.filter((m) => m.accountId === 'acc_2').length, 3);
+
+  const matched = allDocs.filter((m) => mailUtils.matchesSearchQuery(m, 'stripe'));
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].uid, 7);
+});
+
+test('single-collection DB supports projections, bulkWrite upserts, and TTL pruning', async () => {
+  const db = dbLib.createMemoryDatabase();
+  const col = db.collection;
+
+  await col.bulkWrite([
+    {
+      updateOne: {
+        filter: { _id: 'message:acc_1:1' },
+        update: {
+          $set: {
+            _id: 'message:acc_1:1',
+            type: 'message',
+            accountId: 'acc_1',
+            uid: 1,
+            subject: 'Welcome',
+            text: 'Heavy plain body',
+            htmlSafe: '<p>Heavy HTML body</p>',
+          },
+        },
+        upsert: true,
+      },
+    },
+    {
+      updateOne: {
+        filter: { _id: 'refresh:expired' },
+        update: {
+          $set: {
+            _id: 'refresh:expired',
+            type: 'refresh_token',
+            expiresAt: Date.now() - 1000,
+          },
+        },
+        upsert: true,
+      },
+    },
+  ]);
+
+  const summary = await col.findOne(
+    { _id: 'message:acc_1:1' },
+    { projection: { text: 0, htmlSafe: 0 } },
+  );
+  assert.equal(summary.subject, 'Welcome');
+  assert.equal('text' in summary, false);
+  assert.equal('htmlSafe' in summary, false);
+
+  const expired = await col.findOne({ _id: 'refresh:expired' });
+  assert.equal(expired, null);
+});
+
+test('parseCorsOrigins enforces strict HTTP(S) allowlist and rejects wildcards', () => {
+  const allowed = mailUtils.parseCorsOrigins(
+    'https://App.Example.com/, http://localhost:5173, *, ftp://bad.example.com, not-a-url',
+  );
+  assert.equal(allowed.size, 2);
+  assert.equal(mailUtils.isAllowedCorsOrigin('https://app.example.com', allowed), true);
+  assert.equal(mailUtils.isAllowedCorsOrigin('http://localhost:5173', allowed), true);
+  assert.equal(mailUtils.isAllowedCorsOrigin('https://evil.example.com', allowed), false);
+  assert.equal(mailUtils.isAllowedCorsOrigin('https://app.example.com.evil.com', allowed), false);
+  assert.equal(mailUtils.isAllowedCorsOrigin('not-a-url', allowed), false);
+});

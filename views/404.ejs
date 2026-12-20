@@ -1,0 +1,180 @@
+<%- include('partials/head', { title, description, initialAuthStateJson }) %>
+
+<div class="relative z-10 flex min-h-[100dvh] w-full flex-col items-center justify-between px-4 py-8 sm:px-6 lg:px-10">
+  <!-- Minimal Top Brand Bar -->
+  <header class="flex w-full max-w-5xl items-center justify-between gap-3">
+    <a href="/" class="inline-flex items-center gap-2.5 whitespace-nowrap">
+      <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-500 text-slate-950 shadow-lg shadow-cyan-500/25">
+        <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 8l9 6 9-6M5 19h14a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2z"/>
+        </svg>
+      </div>
+      <span class="font-display text-lg font-bold tracking-tight text-white">MailPulse</span>
+    </a>
+
+    <a
+      href="https://github.com/DevEch0/mailpulse"
+      target="_blank"
+      rel="noopener noreferrer"
+      title="Official MailPulse repository on GitHub"
+      aria-label="Official MailPulse repository on GitHub (github.com/DevEch0/mailpulse)"
+      class="inline-flex items-center gap-1.5 rounded-lg border border-white/18 bg-white/[0.08] px-2.5 py-1.5 text-xs font-mono text-slate-100 transition-colors hover:border-cyan-400/50 hover:bg-white/[0.14] hover:text-cyan-200"
+    >
+      <svg class="h-3.5 w-3.5 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+      <span class="hidden sm:inline">github.com/DevEch0/mailpulse</span>
+      <span class="sm:hidden">GitHub</span>
+    </a>
+  </header>
+
+  <!-- Glassy 404 Card with Animated Pixelated Cat -->
+  <main class="my-auto flex w-full max-w-xl flex-col items-center py-8">
+    <div class="glass-panel relative w-full overflow-hidden rounded-3xl px-6 py-9 text-center sm:px-10 sm:py-11">
+      <!-- Subtle specular glow strip behind the cat -->
+      <div class="pointer-events-none absolute inset-x-10 top-6 mx-auto h-36 rounded-full bg-gradient-to-r from-cyan-400/20 via-indigo-400/20 to-emerald-400/15 blur-3xl" aria-hidden="true"></div>
+
+      <!-- Animated Pixel Art Cat (Pure Inline SVG — zero external assets) -->
+      <div class="relative mx-auto flex h-44 w-56 items-center justify-center sm:h-48 sm:w-64" role="img" aria-label="Animated pixelated cat looking around">
+        <!-- Floating pixel sparkles -->
+        <div class="pixel-float-1 pointer-events-none absolute top-4 left-6 h-2 w-2 bg-cyan-300 shadow-[0_0_10px_#22d3ee]" aria-hidden="true"></div>
+        <div class="pixel-float-2 pointer-events-none absolute top-7 right-7 h-2.5 w-2.5 bg-indigo-300 shadow-[0_0_10px_#818cf8]" aria-hidden="true"></div>
+        <div class="pixel-float-3 pointer-events-none absolute bottom-12 left-10 h-1.5 w-1.5 bg-amber-300 shadow-[0_0_10px_#fcd34d]" aria-hidden="true"></div>
+
+        <!-- Soft floor shadow -->
+        <div class="cat-shadow pointer-events-none absolute bottom-3 h-3.5 w-28 rounded-full bg-black/70 blur-sm" aria-hidden="true"></div>
+
+        <svg class="pixel-cat-svg cat-bob relative z-10 h-40 w-48 sm:h-44 sm:w-52" viewBox="0 0 28 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <!-- Animated Wagging Tail -->
+          <g class="cat-tail">
+            <rect x="19" y="16" width="2" height="2" fill="#38bdf8" />
+            <rect x="21" y="15" width="2" height="2" fill="#38bdf8" />
+            <rect x="22" y="13" width="2" height="2" fill="#22d3ee" />
+            <rect x="23" y="11" width="2" height="2" fill="#818cf8" />
+            <rect x="23" y="10" width="2" height="1" fill="#e0f2fe" />
+          </g>
+
+          <!-- Left Ear -->
+          <g>
+            <rect x="6" y="3" width="2" height="1" fill="#818cf8" />
+            <rect x="6" y="4" width="3" height="2" fill="#38bdf8" />
+            <rect x="7" y="4" width="1" height="2" fill="#fda4af" />
+          </g>
+
+          <!-- Right Ear (with occasional cute twitch) -->
+          <g class="cat-ear-twitch">
+            <rect x="15" y="3" width="2" height="1" fill="#818cf8" />
+            <rect x="14" y="4" width="3" height="2" fill="#38bdf8" />
+            <rect x="15" y="4" width="1" height="2" fill="#fda4af" />
+          </g>
+
+          <!-- Head Outline / Silhouette -->
+          <rect x="6" y="6" width="11" height="7" fill="#1e293b" />
+          <rect x="5" y="7" width="13" height="5" fill="#1e293b" />
+          <!-- Head Fill (Luminous cyber cat fur) -->
+          <rect x="6" y="6" width="11" height="1" fill="#7dd3fc" />
+          <rect x="6" y="7" width="11" height="5" fill="#38bdf8" />
+          <rect x="7" y="8" width="9" height="4" fill="#bae6fd" />
+
+          <!-- Forehead Stripes -->
+          <rect x="11" y="6" width="1" height="2" fill="#0284c7" />
+          <rect x="9" y="6" width="1" height="1" fill="#0284c7" />
+          <rect x="13" y="6" width="1" height="1" fill="#0284c7" />
+
+          <!-- Animated Blinking Eyes -->
+          <g class="cat-eyes">
+            <rect x="8" y="9" width="2" height="2" fill="#0f172a" />
+            <rect x="8" y="9" width="1" height="1" fill="#f8fafc" />
+            <rect x="13" y="9" width="2" height="2" fill="#0f172a" />
+            <rect x="13" y="9" width="1" height="1" fill="#f8fafc" />
+          </g>
+
+          <!-- Rosy Pixel Cheeks -->
+          <rect x="6" y="10" width="1" height="1" fill="#fb7185" opacity="0.85" />
+          <rect x="16" y="10" width="1" height="1" fill="#fb7185" opacity="0.85" />
+
+          <!-- Nose & Tiny Mouth -->
+          <rect x="11" y="10" width="1" height="1" fill="#fb7185" />
+          <rect x="10" y="11" width="1" height="1" fill="#0f172a" />
+          <rect x="12" y="11" width="1" height="1" fill="#0f172a" />
+
+          <!-- Whiskers -->
+          <rect x="3" y="9" width="2" height="1" fill="#e2e8f0" opacity="0.8" />
+          <rect x="3" y="11" width="2" height="1" fill="#e2e8f0" opacity="0.65" />
+          <rect x="18" y="9" width="2" height="1" fill="#e2e8f0" opacity="0.8" />
+          <rect x="18" y="11" width="2" height="1" fill="#e2e8f0" opacity="0.65" />
+
+          <!-- Cyber Collar + Glowing Tag -->
+          <rect x="7" y="13" width="9" height="1" fill="#6366f1" />
+          <rect x="11" y="13" width="1" height="2" fill="#fcd34d" />
+
+          <!-- Sitting Body -->
+          <rect x="6" y="14" width="12" height="5" fill="#1e293b" />
+          <rect x="7" y="14" width="10" height="5" fill="#38bdf8" />
+          <rect x="16" y="15" width="3" height="4" fill="#0ea5e9" />
+          <!-- Fluffy Belly Patch -->
+          <rect x="9" y="15" width="5" height="4" fill="#e0f2fe" />
+
+          <!-- Little Front Paws -->
+          <rect x="7" y="19" width="3" height="1" fill="#e0f2fe" />
+          <rect x="12" y="19" width="3" height="1" fill="#e0f2fe" />
+          <rect x="16" y="19" width="3" height="1" fill="#7dd3fc" />
+
+          <!-- Tiny Question Pixel above Cat's Head -->
+          <rect x="20" y="3" width="2" height="1" fill="#fcd34d" />
+          <rect x="22" y="4" width="1" height="1" fill="#fcd34d" />
+          <rect x="21" y="5" width="1" height="1" fill="#fcd34d" />
+          <rect x="21" y="7" width="1" height="1" fill="#fcd34d" />
+        </svg>
+      </div>
+
+      <!-- Status Code & Message -->
+      <p class="font-mono text-6xl font-bold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 via-sky-300 to-indigo-300 sm:text-7xl">
+        404
+      </p>
+      <h1 class="mt-3 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+        Lost in the inbox.
+      </h1>
+      <p class="mx-auto mt-2.5 max-w-md text-sm leading-relaxed text-slate-200">
+        This page doesn't exist or may have been moved. Even our pixel cat couldn't sniff it out.
+      </p>
+
+      <div class="mt-5 inline-flex max-w-full items-center gap-2 rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2 text-xs font-mono text-slate-200">
+        <span class="text-slate-400">path:</span>
+        <span class="truncate text-cyan-200"><%= requestedPath %></span>
+      </div>
+
+      <!-- Actions -->
+      <div class="mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
+        <a
+          href="/"
+          class="btn-luminous inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold sm:w-auto"
+        >
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18"/>
+          </svg>
+          <span>Back to MailPulse</span>
+        </a>
+        <a
+          href="https://github.com/DevEch0/mailpulse"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="btn-glass inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium sm:w-auto"
+        >
+          <svg class="h-4 w-4 shrink-0" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+          <span>View on GitHub</span>
+        </a>
+      </div>
+    </div>
+  </main>
+
+  <!-- Developer Credit Footer -->
+  <footer class="mt-4 w-full max-w-5xl border-t border-white/14 pt-5 text-center text-xs text-slate-300">
+    <span>Developer: </span>
+    <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-medium text-cyan-300 hover:text-cyan-200 hover:underline underline-offset-2">DevEch0</a>
+    <span class="text-slate-400"> ( </span>
+    <a href="https://github.com/DevEch0" target="_blank" rel="noopener noreferrer" class="font-mono text-slate-200 hover:text-cyan-200 hover:underline underline-offset-2">github.com/DevEch0</a>
+    <span class="text-slate-400"> )</span>
+  </footer>
+</div>
+
+  </body>
+</html>

@@ -1,0 +1,242 @@
+const { ImapFlow } = require('imapflow');
+const { simpleParser } = require('mailparser');
+const { decryptSecret } = require('./crypto');
+const {
+  sanitizeEmailHtml,
+  buildSnippet,
+  extractOtpCodes,
+  assertPublicImapHost,
+  sanitizeImapPort,
+} = require('./mail-utils');
+
+const MAX_STORED_TEXT_CHARS = 32000; // ~32 KB per message to protect Atlas M0 512 MB limit
+const MAX_STORED_HTML_CHARS = 64000; // ~64 KB per message
+
+function formatImapError(err) {
+  const raw = String((err && (err.responseText || err.message)) || err || 'Unknown IMAP error');
+  const lower = raw.toLowerCase();
+  if (lower.includes('invalid credentials') || lower.includes('application-specific password') || lower.includes('authenticationfailed') || lower.includes('web login required')) {
+    return 'Authentication failed. Use a valid 16-character Google App Password (with 2-Step Verification enabled).';
+  }
+  if (lower.includes('too many simultaneous connections') || lower.includes('overquota') || lower.includes('bandwidth') || lower.includes('rate limit') || lower.includes('throttle')) {
+    return 'Gmail IMAP rate or connection limit reached. Wait a minute before retrying.';
+  }
+  if (lower.includes('restricted private or loopback')) {
+    return 'IMAP host must point to a public mail server.';
+  }
+  if (lower.includes('enotfound') || lower.includes('getaddrinfo') || lower.includes('could not be resolved')) {
+    return 'IMAP server hostname could not be resolved. Check the host setting and internet access.';
+  }
+  if (lower.includes('etimedout') || lower.includes('timeout')) {
+    return 'Connection to the IMAP server timed out. Please try again.';
+  }
+  if (lower.includes('econnrefused')) {
+    return 'Connection refused by IMAP server. Verify host and port (Gmail uses imap.gmail.com:993).';
+  }
+  if (lower.includes('unsupported state or unable to authenticate data')) {
+    return 'Stored app password could not be decrypted with the current server key. Please edit the account and re-enter its App Password.';
+  }
+  return raw.length > 220 ? `${raw.slice(0, 217)}…` : raw;
+}
+
+async function createImapClient(account, password) {
+  const host = await assertPublicImapHost(account.host);
+  const port = sanitizeImapPort(account.port);
+  const client = new ImapFlow({
+    host,
+    port,
+    secure: port === 993 ? true : account.secure !== false,
+    auth: {
+      user: account.email,
+      pass: password,
+    },
+    logger: false,
+    connectionTimeout: 12000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
+  });
+  // Prevent unhandled EventEmitter errors from crashing the process
+  client.on('error', () => {});
+  return client;
+}
+
+async function parseImapMessage(account, msg) {
+  const parsed = msg.source ? await simpleParser(msg.source) : null;
+  const fromObj = parsed && parsed.from && parsed.from.value && parsed.from.value[0]
+    ? parsed.from.value[0]
+    : (msg.envelope && msg.envelope.from && msg.envelope.from[0] ? msg.envelope.from[0] : {});
+
+  const toText = parsed && parsed.to
+    ? (Array.isArray(parsed.to) ? parsed.to.map((t) => t.text).join(', ') : parsed.to.text)
+    : '';
+
+  const subject = (parsed && parsed.subject) || (msg.envelope && msg.envelope.subject) || '(No Subject)';
+  const dateObj = (parsed && parsed.date) || (msg.envelope && msg.envelope.date) || new Date();
+  const timestamp = dateObj instanceof Date && !Number.isNaN(dateObj.getTime()) ? dateObj.getTime() : Date.now();
+  const fullText = (parsed && parsed.text) ? String(parsed.text) : '';
+  const text = fullText.slice(0, MAX_STORED_TEXT_CHARS);
+  const rawHtml = (parsed && parsed.html) ? String(parsed.html) : '';
+  const htmlSafe = rawHtml ? sanitizeEmailHtml(rawHtml).slice(0, MAX_STORED_HTML_CHARS) : '';
+
+  const attachmentsMeta = parsed && Array.isArray(parsed.attachments)
+    ? parsed.attachments.slice(0, 20).map((att) => ({
+        filename: String(att.filename || 'attachment').slice(0, 120),
+        contentType: String(att.contentType || 'application/octet-stream').slice(0, 80),
+        size: Number(att.size || 0),
+      }))
+    : [];
+
+  const flags = msg.flags instanceof Set ? msg.flags : new Set();
+  const snippetSource = fullText || (rawHtml ? rawHtml.replace(/<[^>]+>/g, ' ') : subject);
+  const otpCodes = extractOtpCodes(subject, fullText.slice(0, 12000) || snippetSource.slice(0, 12000));
+
+  return {
+    _id: `message:${account.id}:${msg.uid}`,
+    type: 'message',
+    accountId: account.id,
+    accountEmail: account.email,
+    uid: Number(msg.uid),
+    messageId: (parsed && parsed.messageId) || (msg.envelope && msg.envelope.messageId) || `${account.id}:${msg.uid}`,
+    subject: String(subject).trim().slice(0, 300) || '(No Subject)',
+    fromName: String(fromObj.name || '').trim().slice(0, 120),
+    fromAddress: String(fromObj.address || 'unknown').trim().slice(0, 200),
+    to: String(toText || account.email).trim().slice(0, 300),
+    date: new Date(timestamp).toISOString(),
+    timestamp,
+    snippet: buildSnippet(snippetSource, 160),
+    text,
+    htmlSafe,
+    hasAttachments: attachmentsMeta.length > 0,
+    attachmentsMeta,
+    seen: flags.has('\\Seen'),
+    flagged: flags.has('\\Flagged'),
+    otpCodes,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function verifyImapConnection(account, plainPassword = null) {
+  const password = plainPassword || decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    try {
+      const exists = Number(client.mailbox ? client.mailbox.exists : 0);
+      return { ok: true, totalMessages: exists };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
+async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3 } = {}) {
+  const password = decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    try {
+      const totalMessages = Number(client.mailbox ? client.mailbox.exists : 0);
+      if (totalMessages === 0) {
+        return { messages: [], totalMessages: 0, hasMoreOnServer: false };
+      }
+
+      const uidsRaw = await client.search({ all: true }, { uid: true });
+      const descUids = Array.isArray(uidsRaw)
+        ? uidsRaw.map(Number).filter(Number.isFinite).sort((a, b) => b - a)
+        : [];
+
+      const filtered = beforeUid !== null && Number.isFinite(Number(beforeUid))
+        ? descUids.filter((u) => u < Number(beforeUid))
+        : descUids;
+
+      const targetUids = filtered.slice(0, limit);
+      const hasMoreOnServer = filtered.length > limit;
+
+      if (targetUids.length === 0) {
+        return { messages: [], totalMessages: descUids.length, hasMoreOnServer: false };
+      }
+
+      const fetched = [];
+      for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
+        const doc = await parseImapMessage(account, msg);
+        fetched.push(doc);
+      }
+
+      fetched.sort((a, b) => b.uid - a.uid);
+      return {
+        messages: fetched,
+        totalMessages: descUids.length,
+        hasMoreOnServer,
+      };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
+async function searchMessagesOnImap(account, query, limit = 20) {
+  const password = decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+  const safeQuery = String(query || '').trim().slice(0, 120);
+  if (!safeQuery) return [];
+
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    try {
+      const uidsRaw = await client.search(
+        {
+          or: [
+            { subject: safeQuery },
+            { from: safeQuery },
+            { body: safeQuery },
+          ],
+        },
+        { uid: true },
+      );
+      const targetUids = Array.isArray(uidsRaw)
+        ? uidsRaw.map(Number).filter(Number.isFinite).sort((a, b) => b - a).slice(0, limit)
+        : [];
+
+      if (targetUids.length === 0) return [];
+
+      const fetched = [];
+      for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
+        const doc = await parseImapMessage(account, msg);
+        fetched.push(doc);
+      }
+      fetched.sort((a, b) => b.timestamp - a.timestamp);
+      return fetched;
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
+module.exports = {
+  formatImapError,
+  verifyImapConnection,
+  fetchMessagesFromImap,
+  searchMessagesOnImap,
+};

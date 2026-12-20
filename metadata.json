@@ -1,0 +1,6 @@
+{
+  "name": "MailPulse — Multi-Gmail IMAP Hub",
+  "description": "Responsive dark glassmorphic multi-account Gmail IMAP dashboard powered by Bun, Express, EJS, Alpine.js, Tailwind CSS, Socket.IO, Mailparser, and MongoDB single-collection storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
