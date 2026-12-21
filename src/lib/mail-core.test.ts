@@ -245,3 +245,19 @@ test('memory DB $in with null matches legacy inbox messages missing folder field
   const trashRows = await col.find({ type: 'message', accountId: 'acc_1', folder: 'trash' });
   assert.deepEqual(trashRows.map((r) => r.subject), ['Deleted Mail']);
 });
+
+test('memory DB getCacheStorageStats counts only cached message documents and excludes accounts or prefs', async () => {
+  const db = dbLib.createMemoryDatabase();
+  const col = db.collection;
+
+  await col.insertOne({ _id: 'account:acc_1', type: 'account', id: 'acc_1', email: 'a@gmail.com' });
+  await col.insertOne({ _id: 'prefs:ui', type: 'preference', lastView: 'account', lastAccountId: 'acc_1' });
+  await col.insertOne({ _id: 'message:acc_1:1', type: 'message', accountId: 'acc_1', uid: 1, subject: 'Hello', text: 'World body' });
+  await col.insertOne({ _id: 'message:acc_1:spam:2', type: 'message', accountId: 'acc_1', folder: 'spam', uid: 2, subject: 'Promo' });
+
+  const stats = await col.getCacheStorageStats(1024 * 1024);
+  assert.equal(stats.messageCount, 2);
+  assert.ok(stats.usedBytes > 0);
+  assert.ok(stats.dbStorageBytes > stats.usedBytes);
+  assert.equal(stats.totalBytes, 1024 * 1024);
+});

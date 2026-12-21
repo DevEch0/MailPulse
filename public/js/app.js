@@ -166,6 +166,25 @@ window.mailPulseApp = function mailPulseApp() {
       message: null,
     },
 
+    dbInfo: {
+      loading: false,
+      cachedMailCount: 0,
+      inboxCount: 0,
+      spamCount: 0,
+      trashCount: 0,
+      usedBytes: 0,
+      dbStorageBytes: 0,
+      totalBytes: 512 * 1024 * 1024,
+    },
+
+    cacheClear: {
+      open: false,
+      requesting: false,
+      clearing: false,
+      otpInput: '',
+      error: '',
+    },
+
     toasts: [],
     _toastSeq: 0,
 
@@ -205,6 +224,22 @@ window.mailPulseApp = function mailPulseApp() {
       return this.messages;
     },
 
+    get dbStoragePercent() {
+      const total = Number(this.dbInfo.totalBytes || 0);
+      const used = Number(this.dbInfo.usedBytes || 0);
+      if (total <= 0 || used <= 0) return 0;
+      return Math.min(100, Math.max(0.8, (used / total) * 100));
+    },
+
+    get dbStoragePercentLabel() {
+      const total = Number(this.dbInfo.totalBytes || 0);
+      const used = Number(this.dbInfo.usedBytes || 0);
+      if (total <= 0 || used <= 0) return '0%';
+      const pct = (used / total) * 100;
+      if (pct < 0.1) return '<0.1%';
+      return `${pct.toFixed(1)}%`;
+    },
+
     init() {
       if (this._initialized) return;
       this._initialized = true;
@@ -216,7 +251,9 @@ window.mailPulseApp = function mailPulseApp() {
         const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
 
         if (e.key === 'Escape') {
-          if (this.confirmDeleteMessage.open) {
+          if (this.cacheClear.open) {
+            this.cancelClearCache();
+          } else if (this.confirmDeleteMessage.open) {
             this.confirmDeleteMessage.open = false;
             this.confirmDeleteMessage.message = null;
           } else if (this.confirmDelete.open) {
@@ -546,6 +583,19 @@ window.mailPulseApp = function mailPulseApp() {
         }
         this.loadStats();
       });
+      socket.on('cache:cleared', (data) => {
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        this.messages = [];
+        this.searchResults = [];
+        this._folderSynced = {};
+        this.oldestUid = null;
+        this.hasMoreHistory = false;
+        this.closeReader();
+        this.loadStats();
+        if (this.settingsModalOpen) {
+          this.loadDbInfo();
+        }
+      });
     },
 
     disconnectSocket() {
@@ -557,7 +607,29 @@ window.mailPulseApp = function mailPulseApp() {
     },
 
     async loadDashboardInitial() {
-      await Promise.all([this.loadStats(), this.loadAllMails()]);
+      const [, prefsRes] = await Promise.all([
+        this.loadStats(),
+        this.apiFetch('/api/preferences').catch(() => null),
+      ]);
+      const prefs = prefsRes && prefsRes.preferences ? prefsRes.preferences : null;
+      if (prefs && prefs.lastView === 'account' && prefs.lastAccountId) {
+        const listRes = await this.apiFetch('/api/accounts').catch(() => null);
+        const accounts = listRes && Array.isArray(listRes.accounts) ? listRes.accounts : [];
+        this.accounts = accounts;
+        if (accounts.some((a) => a.id === prefs.lastAccountId)) {
+          await this.selectAccount(prefs.lastAccountId, { persist: false });
+          return;
+        }
+      }
+      await this.loadAllMails();
+    },
+
+    saveLastViewPreference(lastView, lastAccountId = null) {
+      if (!this.authenticated) return;
+      this.apiFetch('/api/preferences', {
+        method: 'PUT',
+        body: JSON.stringify({ lastView, lastAccountId }),
+      }).catch(() => {});
     },
 
     async loadStats() {
@@ -569,12 +641,15 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    async selectAllMails() {
+    async selectAllMails({ persist = true } = {}) {
       this.activeView = 'all';
       this.activeAccountId = null;
       this.searchActive = false;
       this.feedError = '';
       this.closeReader();
+      if (persist) {
+        this.saveLastViewPreference('all', null);
+      }
       await this.loadAllMails();
     },
 
@@ -601,7 +676,7 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    async selectAccount(accountId) {
+    async selectAccount(accountId, { persist = true } = {}) {
       this.activeView = 'account';
       this.activeAccountId = accountId;
       this.searchActive = false;
@@ -609,6 +684,9 @@ window.mailPulseApp = function mailPulseApp() {
       this.closeReader();
       this.oldestUid = null;
       this.hasMoreHistory = true;
+      if (persist) {
+        this.saveLastViewPreference('account', accountId);
+      }
 
       const folder = this.activeFolder;
       this.loadingFeed = true;
@@ -1152,6 +1230,87 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
+    // Settings & DB Management
+    openSettingsModal() {
+      this.settingsModalOpen = true;
+      this.mobileDrawerOpen = false;
+      this.loadDbInfo();
+    },
+
+    async loadDbInfo() {
+      this.dbInfo.loading = true;
+      try {
+        const data = await this.apiFetch('/api/db/info');
+        if (data && data.dbInfo) {
+          this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
+        } else {
+          this.dbInfo.loading = false;
+        }
+      } catch {
+        this.dbInfo.loading = false;
+      }
+    },
+
+    async requestClearCacheOtp() {
+      if (this.cacheClear.requesting) return;
+      this.cacheClear.requesting = true;
+      this.cacheClear.error = '';
+      try {
+        const data = await this.apiFetch('/api/db/cache/request-otp', { method: 'POST' });
+        this.cacheClear.otpInput = '';
+        this.cacheClear.error = '';
+        this.cacheClear.open = true;
+        this.pushToast(`Cache clear OTP: ${data.otp} (valid for 2m)`, 'info', 15000);
+        this.$nextTick(() => {
+          if (this.$refs.clearCacheOtpInput) this.$refs.clearCacheOtpInput.focus();
+        });
+      } catch (err) {
+        this.pushToast(err.message, 'error');
+      } finally {
+        this.cacheClear.requesting = false;
+      }
+    },
+
+    cancelClearCache() {
+      if (this.cacheClear.clearing) return;
+      this.cacheClear.open = false;
+      this.cacheClear.otpInput = '';
+      this.cacheClear.error = '';
+    },
+
+    async executeClearCache() {
+      if (this.cacheClear.clearing) return;
+      const otp = String(this.cacheClear.otpInput || '').replace(/\D+/g, '').slice(0, 4);
+      if (otp.length !== 4) {
+        this.cacheClear.error = 'Please enter the 4-digit OTP code.';
+        return;
+      }
+      this.cacheClear.clearing = true;
+      this.cacheClear.error = '';
+      try {
+        const data = await this.apiFetch('/api/db/cache/clear', {
+          method: 'POST',
+          body: JSON.stringify({ otp }),
+        });
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (data.dbInfo) this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
+        this.messages = [];
+        this.searchResults = [];
+        this._folderSynced = {};
+        this.oldestUid = null;
+        this.hasMoreHistory = false;
+        this.closeReader();
+        this.cacheClear.open = false;
+        this.cacheClear.otpInput = '';
+        this.loadStats();
+        this.pushToast(`Cleared ${data.deletedCount || 0} cached email(s) from database.`, 'success');
+      } catch (err) {
+        this.cacheClear.error = err.message;
+      } finally {
+        this.cacheClear.clearing = false;
+      }
+    },
+
     // Utilities
     async copyCode(code) {
       try {
@@ -1162,10 +1321,10 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    pushToast(message, type = 'info') {
+    pushToast(message, type = 'info', durationMs = 4200) {
       const id = ++this._toastSeq;
       this.toasts.push({ id, message, type });
-      setTimeout(() => this.dismissToast(id), 4200);
+      setTimeout(() => this.dismissToast(id), durationMs);
     },
 
     dismissToast(id) {

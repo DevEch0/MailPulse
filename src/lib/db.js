@@ -215,11 +215,33 @@ class MemorySingleCollection {
     }
     return { matchedCount, modifiedCount, upsertedCount };
   }
+
+  async getCacheStorageStats(quotaBytes = 512 * 1024 * 1024) {
+    this._pruneExpired();
+    let messageCount = 0;
+    let usedBytes = 0;
+    let dbStorageBytes = 0;
+    for (const doc of this.docs.values()) {
+      const size = Buffer.byteLength(JSON.stringify(doc), 'utf8');
+      dbStorageBytes += size;
+      if (doc.type === 'message') {
+        messageCount += 1;
+        usedBytes += size;
+      }
+    }
+    return {
+      messageCount,
+      usedBytes,
+      dbStorageBytes,
+      totalBytes: quotaBytes,
+    };
+  }
 }
 
 class MongoSingleCollection {
-  constructor(collection) {
+  constructor(collection, db = null) {
     this.collection = collection;
+    this.db = db;
   }
 
   async findOne(filter, options = {}) {
@@ -259,6 +281,56 @@ class MongoSingleCollection {
       return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
     }
     return this.collection.bulkWrite(ops, options);
+  }
+
+  async getCacheStorageStats(quotaBytes = 512 * 1024 * 1024) {
+    let messageCount = 0;
+    let usedBytes = 0;
+
+    try {
+      const agg = await this.collection.aggregate([
+        { $match: { type: 'message' } },
+        {
+          $group: {
+            _id: null,
+            count: { $sum: 1 },
+            bytes: { $sum: { $bsonSize: '$$ROOT' } },
+          },
+        },
+      ]).toArray();
+      if (agg[0]) {
+        messageCount = Number(agg[0].count || 0);
+        usedBytes = Number(agg[0].bytes || 0);
+      }
+    } catch {
+      // Fallback for older MongoDB versions without $bsonSize
+      const docs = await this.collection.find({ type: 'message' }).toArray();
+      messageCount = docs.length;
+      for (const doc of docs) {
+        usedBytes += Buffer.byteLength(JSON.stringify(doc), 'utf8');
+      }
+    }
+
+    let dbStorageBytes = usedBytes;
+    if (this.db && typeof this.db.command === 'function') {
+      try {
+        const stats = await this.db.command({ dbStats: 1 });
+        const dataSize = Number(stats.dataSize || 0);
+        const indexSize = Number(stats.indexSize || 0);
+        if (dataSize + indexSize > 0) {
+          dbStorageBytes = dataSize + indexSize;
+        }
+      } catch {
+        // Ignore if user role lacks dbStats permission
+      }
+    }
+
+    return {
+      messageCount,
+      usedBytes,
+      dbStorageBytes,
+      totalBytes: quotaBytes,
+    };
   }
 }
 
@@ -313,7 +385,7 @@ async function connectDatabase() {
       mode: 'mongodb',
       dbName,
       collectionName,
-      collection: new MongoSingleCollection(col),
+      collection: new MongoSingleCollection(col, db),
       close: async () => {
         await client.close();
       },

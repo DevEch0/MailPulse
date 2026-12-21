@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const { createServer } = require('node:http');
+const crypto = require('node:crypto');
 const path = require('node:path');
 const { Server: SocketIOServer } = require('socket.io');
 
@@ -58,6 +59,11 @@ const REFRESH_ALL_STAGGER_MS = 400;
 const MAX_CACHED_MESSAGES_PER_ACCOUNT = Math.max(30, Number(process.env.MAX_CACHED_MESSAGES_PER_ACCOUNT) || 200);
 const STATS_CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 60000;
+const UI_PREFS_ID = 'prefs:ui';
+const CACHE_OTP_ID = 'otp:clear_cache';
+const CACHE_OTP_TTL_MS = 2 * 60 * 1000;
+const CACHE_OTP_MAX_ATTEMPTS = 5;
+const DB_STORAGE_LIMIT_BYTES = Math.max(1, Number(process.env.MONGODB_STORAGE_LIMIT_MB) || 512) * 1024 * 1024;
 const ACCOUNTS_CACHE_TTL_MS = 30000;
 
 // MongoDB projection to exclude heavy email body/HTML from list & count queries (saves M0 egress)
@@ -1027,6 +1033,14 @@ async function startServer() {
     for (const key of Array.from(lastLiveSearchAt.keys())) {
       if (key === id || key.startsWith(`${id}:`)) lastLiveSearchAt.delete(key);
     }
+    const prefsDoc = await col.findOne({ _id: UI_PREFS_ID, type: 'preference' });
+    if (prefsDoc && prefsDoc.lastAccountId === id) {
+      await col.updateOne(
+        { _id: UI_PREFS_ID },
+        { $set: { type: 'preference', lastView: 'all', lastAccountId: null, updatedAt: new Date().toISOString() } },
+        { upsert: true },
+      );
+    }
     invalidateDataCaches();
 
     const accounts = await getAccountsWithCounts(true);
@@ -1560,6 +1574,168 @@ async function startServer() {
     };
     statsCache = { data: payload, expiresAt: now + STATS_CACHE_TTL_MS };
     res.json(payload);
+  });
+
+  // --- UI Preferences (last opened mail account persisted in DB) ---
+  async function getUiPreferences() {
+    const doc = await col.findOne({ _id: UI_PREFS_ID, type: 'preference' });
+    return {
+      lastView: doc && doc.lastView === 'account' ? 'account' : 'all',
+      lastAccountId: doc && typeof doc.lastAccountId === 'string' && doc.lastAccountId.trim()
+        ? doc.lastAccountId.trim()
+        : null,
+      updatedAt: doc && doc.updatedAt ? doc.updatedAt : null,
+    };
+  }
+
+  async function getDbInfo() {
+    const [storageStats, inboxCount, spamCount, trashCount] = await Promise.all([
+      col.getCacheStorageStats(DB_STORAGE_LIMIT_BYTES),
+      col.countDocuments({ type: 'message', folder: { $in: ['inbox', null] } }),
+      col.countDocuments({ type: 'message', folder: 'spam' }),
+      col.countDocuments({ type: 'message', folder: 'trash' }),
+    ]);
+    return {
+      mode: db.mode,
+      collectionName: db.collectionName,
+      cachedMailCount: storageStats.messageCount,
+      inboxCount,
+      spamCount,
+      trashCount,
+      usedBytes: storageStats.usedBytes,
+      dbStorageBytes: storageStats.dbStorageBytes,
+      totalBytes: storageStats.totalBytes,
+    };
+  }
+
+  app.get('/api/preferences', requireAuth, async (_req, res) => {
+    const preferences = await getUiPreferences();
+    res.json({ ok: true, preferences });
+  });
+
+  app.put('/api/preferences', requireAuth, async (req, res) => {
+    const rawView = String(req.body?.lastView || 'all').trim().toLowerCase();
+    const rawAccountId = req.body?.lastAccountId ? String(req.body.lastAccountId).trim() : null;
+
+    let lastView = 'all';
+    let lastAccountId = null;
+
+    if (rawView === 'account' && rawAccountId) {
+      const account = await col.findOne({ _id: `account:${rawAccountId}`, type: 'account' }, { projection: { id: 1 } });
+      if (account) {
+        lastView = 'account';
+        lastAccountId = account.id;
+      }
+    }
+
+    const updatedAt = new Date().toISOString();
+    await col.updateOne(
+      { _id: UI_PREFS_ID },
+      { $set: { type: 'preference', lastView, lastAccountId, updatedAt } },
+      { upsert: true },
+    );
+
+    res.json({ ok: true, preferences: { lastView, lastAccountId, updatedAt } });
+  });
+
+  // --- Admin Database Info & OTP-Protected Cache Clear ---
+  app.get('/api/db/info', requireAuth, async (_req, res) => {
+    const dbInfo = await getDbInfo();
+    res.json({ ok: true, dbInfo });
+  });
+
+  app.post('/api/db/cache/request-otp', requireAuth, async (_req, res) => {
+    const cachedMailCount = await col.countDocuments({ type: 'message' });
+    if (cachedMailCount === 0) {
+      return res.status(400).json({ error: 'There are no cached emails in the database to clear.' });
+    }
+
+    const otp = String(crypto.randomInt(1000, 10000));
+    const expiresAt = Date.now() + CACHE_OTP_TTL_MS;
+    await col.updateOne(
+      { _id: CACHE_OTP_ID },
+      {
+        $set: {
+          type: 'otp',
+          purpose: 'clear_cache',
+          otpHash: hashToken(otp),
+          attempts: 0,
+          expiresAt,
+          expiresAtDate: new Date(expiresAt),
+          createdAt: new Date().toISOString(),
+        },
+      },
+      { upsert: true },
+    );
+
+    res.json({
+      ok: true,
+      otp,
+      expiresInSec: Math.round(CACHE_OTP_TTL_MS / 1000),
+      cachedMailCount,
+    });
+  });
+
+  app.post('/api/db/cache/clear', requireAuth, async (req, res) => {
+    if (syncInFlight.size > 0) {
+      return res.status(409).json({ error: 'A mail sync is currently running. Please wait until it finishes before clearing the cache.' });
+    }
+
+    const otp = String(req.body?.otp || '').trim();
+    if (!/^\d{4}$/.test(otp)) {
+      return res.status(400).json({ error: 'Please enter the valid 4-digit OTP.' });
+    }
+
+    const otpDoc = await col.findOne({ _id: CACHE_OTP_ID, type: 'otp' });
+    if (!otpDoc || Date.now() > Number(otpDoc.expiresAt || 0)) {
+      await col.deleteOne({ _id: CACHE_OTP_ID });
+      return res.status(400).json({ error: 'OTP has expired. Please request a new 4-digit OTP.' });
+    }
+
+    const attempts = Number(otpDoc.attempts || 0);
+    if (attempts >= CACHE_OTP_MAX_ATTEMPTS) {
+      await col.deleteOne({ _id: CACHE_OTP_ID });
+      return res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+    }
+
+    if (!safeEqualText(hashToken(otp), String(otpDoc.otpHash || ''))) {
+      await col.updateOne({ _id: CACHE_OTP_ID }, { $set: { attempts: attempts + 1 } });
+      return res.status(400).json({ error: 'Invalid OTP code. Check the 4-digit code shown in the notification.' });
+    }
+
+    await col.deleteOne({ _id: CACHE_OTP_ID });
+    const deleteResult = await col.deleteMany({ type: 'message' });
+
+    const allAccounts = await col.find({ type: 'account' }, { projection: { id: 1 } });
+    const nowIso = new Date().toISOString();
+    await Promise.all(
+      allAccounts.map((acc) => col.updateOne(
+        { _id: `account:${acc.id}` },
+        {
+          $set: {
+            totalMessages: 0,
+            spamTotalMessages: 0,
+            trashTotalMessages: 0,
+            lastSyncedAt: null,
+            updatedAt: nowIso,
+          },
+        },
+      )),
+    );
+
+    lastSyncAttemptAt.clear();
+    lastLiveSearchAt.clear();
+    invalidateDataCaches();
+
+    const [accounts, dbInfo] = await Promise.all([
+      getAccountsWithCounts(true),
+      getDbInfo(),
+    ]);
+
+    const deletedCount = Number(deleteResult?.deletedCount || 0);
+    io.to('admin').emit('cache:cleared', { deletedCount, accounts });
+
+    res.json({ ok: true, deletedCount, accounts, dbInfo });
   });
 
   // Custom 404 handler (JSON for API routes, glassy pixel-cat page for browser routes)
