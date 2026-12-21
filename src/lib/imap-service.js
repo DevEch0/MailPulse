@@ -308,10 +308,52 @@ async function deleteMessageOnImap(account, uid, folder = 'inbox') {
   }
 }
 
+async function restoreMessageOnImap(account, uid) {
+  const numericUid = Number(uid);
+  if (!Number.isFinite(numericUid) || numericUid <= 0) {
+    throw new Error('Invalid message UID.');
+  }
+
+  const password = decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+
+  try {
+    await client.connect();
+    const mailboxes = await client.list();
+    const trashPath = findSpecialFolderPath(mailboxes, 'trash');
+    if (!trashPath) {
+      return { ok: true, action: 'restored', alreadyMissing: true, mailbox: null, targetMailbox: 'INBOX' };
+    }
+
+    const lock = await client.getMailboxLock(trashPath, { readOnly: false });
+    try {
+      const exists = await client.fetchOne(String(numericUid), { uid: true }, { uid: true });
+      if (!exists) {
+        return { ok: true, action: 'restored', alreadyMissing: true, mailbox: trashPath, targetMailbox: 'INBOX' };
+      }
+
+      const moved = await client.messageMove(String(numericUid), 'INBOX', { uid: true });
+      if (!moved) {
+        throw new Error('Could not move this message back to Gmail Inbox.');
+      }
+      return { ok: true, action: 'restored', alreadyMissing: false, mailbox: trashPath, targetMailbox: 'INBOX' };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
 module.exports = {
   formatImapError,
   verifyImapConnection,
   fetchMessagesFromImap,
   searchMessagesOnImap,
   deleteMessageOnImap,
+  restoreMessageOnImap,
 };

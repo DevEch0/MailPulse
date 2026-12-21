@@ -320,4 +320,61 @@ test('sanitizeAccountForClient exposes pinned, pinnedAt, and sortOrder with safe
   });
   assert.ok(invalid);
   assert.equal(invalid.sortOrder, null);
+  assert.equal(invalid.deleted, false);
+  assert.equal(invalid.deletedAt, null);
+});
+
+test('soft-delete helpers identify deleted accounts, sort newest deleted first, and filter legacy docs cleanly', async () => {
+  assert.equal(mailUtils.isAccountDeleted(null), false);
+  assert.equal(mailUtils.isAccountDeleted({ id: 'a1' }), false);
+  assert.equal(mailUtils.isAccountDeleted({ id: 'a2', deleted: false }), false);
+  assert.equal(mailUtils.isAccountDeleted({ id: 'a3', deleted: true }), true);
+
+  const sortedDeleted = mailUtils.sortDeletedAccounts([
+    { id: 'd1', email: 'older@gmail.com', deleted: true, deletedAt: '2026-06-01T10:00:00.000Z' },
+    { id: 'd2', email: 'newest@gmail.com', deleted: true, deletedAt: '2026-06-03T10:00:00.000Z' },
+    { id: 'd3', email: 'middle@gmail.com', deleted: true, deletedAt: '2026-06-02T10:00:00.000Z' },
+  ]);
+  assert.deepEqual(sortedDeleted.map((a) => a.id), ['d2', 'd3', 'd1']);
+
+  const db = dbLib.createMemoryDatabase();
+  const col = db.collection;
+  await col.insertOne({ _id: 'account:legacy', type: 'account', id: 'legacy', email: 'legacy@gmail.com' });
+  await col.insertOne({ _id: 'account:active', type: 'account', id: 'active', email: 'active@gmail.com', deleted: false });
+  await col.insertOne({ _id: 'account:gone', type: 'account', id: 'gone', email: 'gone@gmail.com', deleted: true, deletedAt: '2026-06-03T10:00:00.000Z' });
+
+  const activeRows = await col.find({ type: 'account', deleted: { $in: [false, null] } });
+  assert.deepEqual(activeRows.map((a) => a.id).sort(), ['active', 'legacy']);
+
+  const deletedRows = await col.find({ type: 'account', deleted: true });
+  assert.deepEqual(deletedRows.map((a) => a.id), ['gone']);
+});
+
+test('isSyncedRecently skips accounts synced within 5 minutes and allows older or missing timestamps', () => {
+  const now = Date.parse('2026-12-21T12:00:00.000Z');
+  assert.equal(mailUtils.AUTO_SYNC_MIN_INTERVAL_MS, 5 * 60 * 1000);
+
+  assert.equal(mailUtils.isSyncedRecently(null, undefined, now), false);
+  assert.equal(mailUtils.isSyncedRecently('', undefined, now), false);
+  assert.equal(mailUtils.isSyncedRecently('not-a-date', undefined, now), false);
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:59:00.000Z', undefined, now), true); // 1m ago
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:55:01.000Z', undefined, now), true); // 4m59s ago
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:55:00.000Z', undefined, now), false); // exactly 5m ago
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:40:00.000Z', undefined, now), false); // 20m ago
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T12:05:00.000Z', undefined, now), false); // future skew
+
+  const customWindow = 60 * 1000;
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:59:30.000Z', customWindow, now), true);
+  assert.equal(mailUtils.isSyncedRecently('2026-12-21T11:58:00.000Z', customWindow, now), false);
+
+  const sanitized = mailUtils.sanitizeAccountForClient({
+    id: 'acc_sync',
+    email: 'sync@gmail.com',
+    lastSyncedAt: '2026-12-21T11:59:00.000Z',
+    lastSpamSyncedAt: '2026-12-21T11:58:00.000Z',
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.lastSyncedAt, '2026-12-21T11:59:00.000Z');
+  assert.equal(sanitized.lastSpamSyncedAt, '2026-12-21T11:58:00.000Z');
+  assert.equal(sanitized.lastTrashSyncedAt, null);
 });

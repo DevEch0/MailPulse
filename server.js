@@ -25,7 +25,11 @@ const {
   assertPublicImapHost,
   serializeJsonForScript,
   MAX_PINNED_ACCOUNTS,
+  AUTO_SYNC_MIN_INTERVAL_MS,
+  isSyncedRecently,
+  isAccountDeleted,
   sortAccountsForDisplay,
+  sortDeletedAccounts,
   sanitizeAccountForClient,
   sanitizeMessageSummary,
   mergeLatestPerAccount,
@@ -42,6 +46,7 @@ const {
   fetchMessagesFromImap,
   searchMessagesOnImap,
   deleteMessageOnImap,
+  restoreMessageOnImap,
 } = require('./src/lib/imap-service');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -63,6 +68,7 @@ const STATS_CACHE_TTL_MS = 15000;
 const SESSION_CACHE_TTL_MS = 60000;
 const UI_PREFS_ID = 'prefs:ui';
 const CACHE_OTP_ID = 'otp:clear_cache';
+const ACCOUNT_DELETE_OTP_PREFIX = 'otp:delete_account:';
 const CACHE_OTP_TTL_MS = 2 * 60 * 1000;
 const CACHE_OTP_MAX_ATTEMPTS = 5;
 const DB_STORAGE_LIMIT_BYTES = Math.max(1, Number(process.env.MONGODB_STORAGE_LIMIT_MB) || 512) * 1024 * 1024;
@@ -424,7 +430,7 @@ async function startServer() {
       return accountsCache.data;
     }
 
-    const accounts = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
+    const accounts = await col.find({ type: 'account', deleted: { $in: [false, null] } }, { sort: { createdAt: 1 } });
     const enriched = await Promise.all(
       accounts.map(async (acc) => {
         const inboxFilter = { type: 'message', accountId: acc.id, folder: { $in: ['inbox', null] } };
@@ -443,6 +449,21 @@ async function startServer() {
     const sorted = sortAccountsForDisplay(enriched);
     accountsCache = { data: sorted, expiresAt: now + ACCOUNTS_CACHE_TTL_MS };
     return sorted;
+  }
+
+  async function getDeletedAccountsWithCounts() {
+    const accounts = await col.find({ type: 'account', deleted: true });
+    const enriched = await Promise.all(
+      accounts.map(async (acc) => {
+        const indexedCount = await col.countDocuments({ type: 'message', accountId: acc.id });
+        return sanitizeAccountForClient({
+          ...acc,
+          indexedCount,
+          unreadCount: 0,
+        });
+      }),
+    );
+    return sortDeletedAccounts(enriched);
   }
 
   async function getAccountMap() {
@@ -568,8 +589,10 @@ async function startServer() {
         accountUpdates.lastSyncedAt = nowIso;
         accountUpdates.totalMessages = result.totalMessages;
       } else if (safeFolder === 'spam') {
+        accountUpdates.lastSpamSyncedAt = nowIso;
         accountUpdates.spamTotalMessages = result.totalMessages;
       } else if (safeFolder === 'trash') {
+        accountUpdates.lastTrashSyncedAt = nowIso;
         accountUpdates.trashTotalMessages = result.totalMessages;
       }
 
@@ -883,6 +906,11 @@ async function startServer() {
     res.json({ accounts });
   });
 
+  app.get('/api/accounts/deleted', requireAuth, async (_req, res) => {
+    const deletedAccounts = await getDeletedAccountsWithCounts();
+    res.json({ ok: true, deletedAccounts });
+  });
+
   app.post('/api/accounts', requireAuth, async (req, res) => {
     const email = String(req.body.email || '').trim().toLowerCase();
     const rawPassword = String(req.body.appPassword || '');
@@ -912,10 +940,15 @@ async function startServer() {
 
     const duplicate = await col.findOne({ type: 'account', email });
     if (duplicate) {
+      if (isAccountDeleted(duplicate)) {
+        return res.status(409).json({
+          error: 'This email account is in Deleted Accounts. Recover it from Settings instead.',
+        });
+      }
       return res.status(409).json({ error: 'This email account is already saved.' });
     }
 
-    const existingCount = await col.countDocuments({ type: 'account' });
+    const existingCount = await col.countDocuments({ type: 'account', deleted: { $in: [false, null] } });
     const id = createId('acc');
     const nowIso = new Date().toISOString();
     const accountDoc = {
@@ -970,7 +1003,9 @@ async function startServer() {
       return res.status(400).json({ error: 'orderedIds must be an array of account IDs.' });
     }
 
-    const existingAccounts = sortAccountsForDisplay(await col.find({ type: 'account' }));
+    const existingAccounts = sortAccountsForDisplay(
+      await col.find({ type: 'account', deleted: { $in: [false, null] } }),
+    );
     const byId = new Map(existingAccounts.map((acc) => [acc.id, acc]));
     const rankMap = new Map(orderedIds.map((id, idx) => [id, idx]));
 
@@ -1012,7 +1047,7 @@ async function startServer() {
 
   app.patch('/api/accounts/:id/pin', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!existing) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1027,7 +1062,7 @@ async function startServer() {
 
     const nowIso = new Date().toISOString();
     if (wantPinned) {
-      const currentPinned = await col.find({ type: 'account', pinned: true });
+      const currentPinned = await col.find({ type: 'account', pinned: true, deleted: { $in: [false, null] } });
       if (currentPinned.length >= MAX_PINNED_ACCOUNTS) {
         return res.status(400).json({ error: `You can pin up to ${MAX_PINNED_ACCOUNTS} accounts.` });
       }
@@ -1069,7 +1104,7 @@ async function startServer() {
 
   app.put('/api/accounts/:id', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!existing) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1129,13 +1164,25 @@ async function startServer() {
 
   app.delete('/api/accounts/:id', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!existing) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
 
-    await col.deleteOne({ _id: `account:${id}` });
-    await col.deleteMany({ type: 'message', accountId: id });
+    const nowIso = new Date().toISOString();
+    await col.updateOne(
+      { _id: `account:${id}`, type: 'account' },
+      {
+        $set: {
+          deleted: true,
+          deletedAt: nowIso,
+          pinned: false,
+          pinnedAt: null,
+          sortOrder: null,
+          updatedAt: nowIso,
+        },
+      },
+    );
     for (const key of Array.from(lastSyncAttemptAt.keys())) {
       if (key === id || key.startsWith(`${id}:`)) lastSyncAttemptAt.delete(key);
     }
@@ -1146,21 +1193,158 @@ async function startServer() {
     if (prefsDoc && prefsDoc.lastAccountId === id) {
       await col.updateOne(
         { _id: UI_PREFS_ID },
-        { $set: { type: 'preference', lastView: 'all', lastAccountId: null, updatedAt: new Date().toISOString() } },
+        { $set: { type: 'preference', lastView: 'all', lastAccountId: null, updatedAt: nowIso } },
         { upsert: true },
       );
     }
     invalidateDataCaches();
 
-    const accounts = await getAccountsWithCounts(true);
-    io.to('admin').emit('account:deleted', { accountId: id, accounts });
+    const [accounts, deletedAccounts] = await Promise.all([
+      getAccountsWithCounts(true),
+      getDeletedAccountsWithCounts(),
+    ]);
+    io.to('admin').emit('account:deleted', { accountId: id, accounts, deletedAccounts });
 
-    res.json({ ok: true, accounts });
+    res.json({ ok: true, softDeleted: true, accounts, deletedAccounts });
+  });
+
+  app.post('/api/accounts/:id/recover', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing || !isAccountDeleted(existing)) {
+      return res.status(404).json({ error: 'Deleted account not found.' });
+    }
+
+    const nowIso = new Date().toISOString();
+    await col.updateOne(
+      { _id: `account:${id}`, type: 'account' },
+      {
+        $set: {
+          deleted: false,
+          deletedAt: null,
+          updatedAt: nowIso,
+        },
+      },
+    );
+    invalidateDataCaches();
+
+    const [accounts, deletedAccounts] = await Promise.all([
+      getAccountsWithCounts(true),
+      getDeletedAccountsWithCounts(),
+    ]);
+    const recovered = accounts.find((a) => a.id === id) || null;
+    io.to('admin').emit('account:recovered', { account: recovered, accounts, deletedAccounts });
+
+    res.json({ ok: true, account: recovered, accounts, deletedAccounts });
+  });
+
+  app.post('/api/accounts/:id/delete-otp', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing || !isAccountDeleted(existing)) {
+      return res.status(404).json({ error: 'Deleted account not found.' });
+    }
+    if (syncInFlight.has(id)) {
+      return res.status(409).json({ error: 'A sync is currently running for this account. Please wait a moment.' });
+    }
+
+    const otp = String(crypto.randomInt(1000, 10000));
+    const expiresAt = Date.now() + CACHE_OTP_TTL_MS;
+    const otpKey = `${ACCOUNT_DELETE_OTP_PREFIX}${id}`;
+    const cachedMailCount = await col.countDocuments({ type: 'message', accountId: id });
+
+    await col.updateOne(
+      { _id: otpKey },
+      {
+        $set: {
+          type: 'otp',
+          purpose: 'delete_account_permanently',
+          accountId: id,
+          otpHash: hashToken(otp),
+          attempts: 0,
+          expiresAt,
+          expiresAtDate: new Date(expiresAt),
+          createdAt: new Date().toISOString(),
+        },
+      },
+      { upsert: true },
+    );
+
+    res.json({
+      ok: true,
+      otp,
+      expiresInSec: Math.round(CACHE_OTP_TTL_MS / 1000),
+      cachedMailCount,
+    });
+  });
+
+  app.post('/api/accounts/:id/permanent-delete', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const otp = String(req.body?.otp || '').trim();
+    if (!/^\d{4}$/.test(otp)) {
+      return res.status(400).json({ error: 'Please enter the valid 4-digit OTP.' });
+    }
+
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing || !isAccountDeleted(existing)) {
+      return res.status(404).json({ error: 'Deleted account not found.' });
+    }
+    if (syncInFlight.has(id)) {
+      return res.status(409).json({ error: 'A sync is currently running for this account. Please wait a moment.' });
+    }
+
+    const otpKey = `${ACCOUNT_DELETE_OTP_PREFIX}${id}`;
+    const otpDoc = await col.findOne({ _id: otpKey, type: 'otp', accountId: id });
+    if (!otpDoc || Date.now() > Number(otpDoc.expiresAt || 0)) {
+      await col.deleteOne({ _id: otpKey });
+      return res.status(400).json({ error: 'OTP has expired. Please request a new 4-digit OTP.' });
+    }
+
+    const attempts = Number(otpDoc.attempts || 0);
+    if (attempts >= CACHE_OTP_MAX_ATTEMPTS) {
+      await col.deleteOne({ _id: otpKey });
+      return res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
+    }
+
+    if (!safeEqualText(hashToken(otp), String(otpDoc.otpHash || ''))) {
+      await col.updateOne({ _id: otpKey }, { $set: { attempts: attempts + 1 } });
+      return res.status(400).json({ error: 'Invalid OTP code. Check the 4-digit code shown in the top notification.' });
+    }
+
+    await col.deleteOne({ _id: otpKey });
+    const msgResult = await col.deleteMany({ type: 'message', accountId: id });
+    await col.deleteOne({ _id: `account:${id}`, type: 'account' });
+
+    for (const key of Array.from(lastSyncAttemptAt.keys())) {
+      if (key === id || key.startsWith(`${id}:`)) lastSyncAttemptAt.delete(key);
+    }
+    for (const key of Array.from(lastLiveSearchAt.keys())) {
+      if (key === id || key.startsWith(`${id}:`)) lastLiveSearchAt.delete(key);
+    }
+    invalidateDataCaches();
+
+    const [deletedAccounts, dbInfo] = await Promise.all([
+      getDeletedAccountsWithCounts(),
+      getDbInfo(),
+    ]);
+    io.to('admin').emit('account:permanently-deleted', {
+      accountId: id,
+      deletedAccounts,
+      deletedMessagesCount: Number(msgResult?.deletedCount || 0),
+    });
+
+    res.json({
+      ok: true,
+      accountId: id,
+      deletedMessagesCount: Number(msgResult?.deletedCount || 0),
+      deletedAccounts,
+      dbInfo,
+    });
   });
 
   app.post('/api/accounts/:id/test', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!account) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1195,7 +1379,7 @@ async function startServer() {
   // --- Account Messages (Indexed projection queries, latest 3 + scroll-up 10-chunk history) ---
   app.get('/api/accounts/:id/messages', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!account) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1240,7 +1424,7 @@ async function startServer() {
 
   app.post('/api/accounts/:id/refresh', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!account) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1280,7 +1464,7 @@ async function startServer() {
 
   app.post('/api/accounts/:id/history', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
-    const account = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    const account = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
     if (!account) {
       return res.status(404).json({ error: 'Email account not found.' });
     }
@@ -1421,24 +1605,74 @@ async function startServer() {
     });
   });
 
+  let activeRefreshAll = null;
+
+  function getFolderLastSyncedAt(account, folder) {
+    if (!account) return null;
+    if (folder === 'spam') return account.lastSpamSyncedAt || null;
+    if (folder === 'trash') return account.lastTrashSyncedAt || null;
+    return account.lastSyncedAt || null;
+  }
+
+  app.post('/api/mails/refresh-all/cancel', requireAuth, (_req, res) => {
+    if (activeRefreshAll && !activeRefreshAll.cancelled) {
+      activeRefreshAll.cancelled = true;
+      return res.json({ ok: true, cancelling: true });
+    }
+    return res.json({ ok: true, cancelling: Boolean(activeRefreshAll) });
+  });
+
   app.post('/api/mails/refresh-all', requireAuth, async (req, res) => {
     const folder = normalizeFolder(req.body && req.body.folder);
-    const accountsRaw = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
+    const manual = Boolean(req.body && req.body.manual === true);
+    const accountsRaw = await col.find({ type: 'account', deleted: { $in: [false, null] } }, { sort: { createdAt: 1 } });
     const results = [];
-    for (let i = 0; i < accountsRaw.length; i++) {
-      const acc = accountsRaw[i];
-      io.to('admin').emit('sync:progress', {
-        current: i + 1,
-        total: accountsRaw.length,
-        email: acc.email,
-        accountId: acc.id,
-        folder,
-      });
-      const r = await syncAccountLatest(acc, 3, { folder });
-      results.push({ accountId: acc.id, email: acc.email, ...r });
-      // Small stagger between accounts to avoid hitting Gmail IMAP burst throttling
-      if (i < accountsRaw.length - 1 && !r.cached && !r.skipped) {
-        await sleep(REFRESH_ALL_STAGGER_MS);
+    let skippedRecentCount = 0;
+
+    const run = { id: Date.now() + Math.random(), cancelled: false };
+    activeRefreshAll = run;
+
+    try {
+      for (let i = 0; i < accountsRaw.length; i++) {
+        if (run.cancelled) {
+          break;
+        }
+        const acc = accountsRaw[i];
+
+        if (!manual && isSyncedRecently(getFolderLastSyncedAt(acc, folder), AUTO_SYNC_MIN_INTERVAL_MS)) {
+          skippedRecentCount += 1;
+          results.push({
+            accountId: acc.id,
+            email: acc.email,
+            ok: true,
+            skipped: true,
+            cached: true,
+            reason: 'Synced within the last 5 minutes.',
+          });
+          continue;
+        }
+
+        io.to('admin').emit('sync:progress', {
+          current: i + 1,
+          total: accountsRaw.length,
+          email: acc.email,
+          accountId: acc.id,
+          folder,
+        });
+        const r = await syncAccountLatest(acc, 3, { folder, force: manual });
+        results.push({ accountId: acc.id, email: acc.email, ...r });
+
+        if (run.cancelled) {
+          break;
+        }
+        // Small stagger between accounts to avoid hitting Gmail IMAP burst throttling
+        if (i < accountsRaw.length - 1 && !r.cached && !r.skipped) {
+          await sleep(REFRESH_ALL_STAGGER_MS);
+        }
+      }
+    } finally {
+      if (activeRefreshAll && activeRefreshAll.id === run.id) {
+        activeRefreshAll = null;
       }
     }
 
@@ -1457,8 +1691,19 @@ async function startServer() {
     );
     const merged = mergeLatestPerAccount(perAccountLists.flat(), 3);
 
+    if (run.cancelled) {
+      io.to('admin').emit('sync:cancelled', {
+        completed: results.length,
+        total: accountsRaw.length,
+        folder,
+        accounts,
+      });
+    }
+
     res.json({
       ok: true,
+      cancelled: run.cancelled,
+      skippedRecentCount,
       folder,
       results,
       accounts,
@@ -1586,6 +1831,65 @@ async function startServer() {
     }
   });
 
+  app.post('/api/messages/:id/restore', requireAuth, async (req, res) => {
+    const msgId = String(req.params.id || '');
+    const msg = await col.findOne({ _id: msgId, type: 'message' }, { projection: MESSAGE_SUMMARY_PROJECTION });
+    if (!msg) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+    const folder = normalizeFolder(msg.folder);
+    if (folder !== 'trash') {
+      return res.status(400).json({ error: 'Only emails in Trash can be restored to Inbox.' });
+    }
+
+    const account = await col.findOne({ _id: `account:${msg.accountId}`, type: 'account', deleted: { $in: [false, null] } });
+    if (!account) {
+      return res.status(404).json({ error: 'Associated email account was not found or is currently deleted.' });
+    }
+
+    if (syncInFlight.has(account.id)) {
+      return res.status(429).json({ error: 'A sync is currently running for this account. Please wait a moment and try restoring again.' });
+    }
+
+    syncInFlight.add(account.id);
+    try {
+      const imapResult = await restoreMessageOnImap(account, msg.uid);
+      await col.deleteOne({ _id: msgId, type: 'message' });
+
+      lastSyncAttemptAt.delete(`${account.id}:inbox`);
+      lastSyncAttemptAt.delete(`${account.id}:trash`);
+
+      const updates = { updatedAt: new Date().toISOString() };
+      if (Number(account.trashTotalMessages || 0) > 0) {
+        updates.trashTotalMessages = Math.max(0, Number(account.trashTotalMessages) - 1);
+      }
+      if (!imapResult.alreadyMissing && Number(account.totalMessages || 0) >= 0) {
+        updates.totalMessages = Number(account.totalMessages || 0) + 1;
+      }
+      await col.updateOne({ _id: `account:${account.id}` }, { $set: updates });
+
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('message:restored', {
+        messageId: msgId,
+        accountId: account.id,
+        accounts,
+      });
+
+      return res.json({
+        ok: true,
+        action: 'restored',
+        alreadyMissing: Boolean(imapResult.alreadyMissing),
+        accounts,
+      });
+    } catch (err) {
+      const error = formatImapError(err);
+      return res.status(502).json({ ok: false, error: `Failed to restore email on Gmail: ${error}` });
+    } finally {
+      syncInFlight.delete(account.id);
+    }
+  });
+
   // --- Search (Bounded summary projection + cooldown on live IMAP search) ---
   app.get('/api/search', requireAuth, async (req, res) => {
     const q = String(req.query.q || '').trim().slice(0, 120);
@@ -1606,8 +1910,8 @@ async function startServer() {
 
     if (live) {
       const targetAccounts = accountId && accountId !== 'all'
-        ? await col.find({ type: 'account', id: accountId })
-        : await col.find({ type: 'account' });
+        ? await col.find({ type: 'account', id: accountId, deleted: { $in: [false, null] } })
+        : await col.find({ type: 'account', deleted: { $in: [false, null] } });
 
       for (const acc of targetAccounts) {
         const searchKey = `${acc.id}:${folder}`;
@@ -1635,11 +1939,11 @@ async function startServer() {
       projection: { htmlSafe: 0 },
     });
 
+    const accountMap = await getAccountMap();
     const matched = pool
-      .filter((m) => matchesSearchQuery(m, q))
+      .filter((m) => accountMap.has(m.accountId) && matchesSearchQuery(m, q))
       .slice(0, 60);
 
-    const accountMap = await getAccountMap();
     res.json({
       query: q,
       folder,
@@ -1657,12 +1961,18 @@ async function startServer() {
     }
 
     const accounts = await getAccountsWithCounts();
-    const inboxFilter = { type: 'message', folder: { $in: ['inbox', null] } };
-    const [messageCount, unreadCount, starredCount] = await Promise.all([
-      col.countDocuments(inboxFilter),
-      col.countDocuments({ ...inboxFilter, seen: false }),
-      col.countDocuments({ ...inboxFilter, flagged: true }),
-    ]);
+    const activeIds = accounts.map((a) => a.id);
+    let messageCount = 0;
+    let unreadCount = 0;
+    let starredCount = 0;
+    if (activeIds.length > 0) {
+      const inboxFilter = { type: 'message', accountId: { $in: activeIds }, folder: { $in: ['inbox', null] } };
+      [messageCount, unreadCount, starredCount] = await Promise.all([
+        col.countDocuments(inboxFilter),
+        col.countDocuments({ ...inboxFilter, seen: false }),
+        col.countDocuments({ ...inboxFilter, flagged: true }),
+      ]);
+    }
     const latestSync = accounts
       .map((a) => a.lastSyncedAt)
       .filter(Boolean)
@@ -1730,7 +2040,10 @@ async function startServer() {
     let lastAccountId = null;
 
     if (rawView === 'account' && rawAccountId) {
-      const account = await col.findOne({ _id: `account:${rawAccountId}`, type: 'account' }, { projection: { id: 1 } });
+      const account = await col.findOne(
+        { _id: `account:${rawAccountId}`, type: 'account', deleted: { $in: [false, null] } },
+        { projection: { id: 1 } },
+      );
       if (account) {
         lastView = 'account';
         lastAccountId = account.id;

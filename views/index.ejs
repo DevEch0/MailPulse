@@ -1,9 +1,36 @@
 <%- include('partials/head', { title, description, initialAuthState, initialAuthStateJson }) %>
 
 <div x-data="mailPulseApp()" x-init="init()" class="relative z-10 min-h-[100dvh]">
+  <!-- Top Toast Notifications (high-priority OTP alerts, always visible above modals) -->
+  <div class="pointer-events-none fixed top-4 left-1/2 z-[100] flex w-[calc(100%-2rem)] max-w-md -translate-x-1/2 flex-col gap-2" aria-live="assertive">
+    <template x-for="toast in topToasts" :key="toast.id">
+      <div
+        x-transition:enter="transition ease-out duration-200"
+        x-transition:enter-start="opacity-0 -translate-y-3"
+        x-transition:enter-end="opacity-100 translate-y-0"
+        x-transition:leave="transition ease-in duration-150"
+        x-transition:leave-start="opacity-100 translate-y-0"
+        x-transition:leave-end="opacity-0 -translate-y-2"
+        class="pointer-events-auto flex items-start gap-3 rounded-xl border px-4 py-3 text-sm shadow-2xl backdrop-blur-xl bg-[#0b1326]/95"
+        :class="{
+          'border-emerald-400/45 text-emerald-100 shadow-emerald-950/50': toast.type === 'success',
+          'border-rose-400/45 text-rose-100 shadow-rose-950/50': toast.type === 'error',
+          'border-amber-400/50 text-amber-100 shadow-amber-950/50': toast.type === 'info'
+        }"
+      >
+        <div class="min-w-0 flex-1">
+          <p class="font-medium leading-snug break-words" x-text="toast.message"></p>
+        </div>
+        <button type="button" @click="dismissToast(toast.id)" aria-label="Dismiss notification" class="shrink-0 text-slate-400 hover:text-slate-100">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </template>
+  </div>
+
   <!-- Live Toast Notifications (anchored safely away from desktop header and mobile bottom navbar) -->
   <div class="pointer-events-none fixed right-4 bottom-[76px] z-[90] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 lg:bottom-5" aria-live="polite">
-    <template x-for="toast in toasts" :key="toast.id">
+    <template x-for="toast in bottomToasts" :key="toast.id">
       <div
         x-transition.opacity.duration.180ms
         class="glass-panel pointer-events-auto flex items-start gap-3 rounded-xl px-4 py-3 text-sm"
@@ -732,15 +759,33 @@
 
           <!-- Progress Banner when Refresh All runs -->
           <div
-            x-show="syncProgress.active"
+            x-show="syncProgress.active || syncAllActive"
+            x-cloak
             class="mx-4 mt-4 rounded-xl border border-cyan-400/25 bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-100 sm:mx-6"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="truncate" x-text="`Syncing ${syncProgress.email} (${syncProgress.current}/${syncProgress.total})…`"></span>
-              <span class="font-mono tabular-nums" x-text="Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100) + '%'"></span>
+              <span
+                class="min-w-0 flex-1 truncate"
+                x-text="cancellingSyncAll ? 'Cancelling sync…' : (syncProgress.active ? `Syncing ${syncProgress.email} (${syncProgress.current}/${syncProgress.total})…` : 'Preparing sync…')"
+              ></span>
+              <div class="flex shrink-0 items-center gap-2.5">
+                <span
+                  x-show="syncProgress.active"
+                  class="font-mono tabular-nums"
+                  x-text="Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100) + '%'"
+                ></span>
+                <button
+                  x-show="syncAllActive"
+                  type="button"
+                  @click="cancelSyncAll()"
+                  :disabled="cancellingSyncAll"
+                  class="rounded-lg border border-rose-400/35 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-100 transition-colors hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+                  x-text="cancellingSyncAll ? 'Cancelling…' : 'Cancel'"
+                ></button>
+              </div>
             </div>
             <div class="mt-2 h-1 w-full overflow-hidden rounded-full bg-white/10">
-              <div class="h-full bg-cyan-400 transition-all duration-200" :style="`width: ${Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100)}%`"></div>
+              <div class="h-full bg-cyan-400 transition-all duration-200" :style="`width: ${syncProgress.active ? Math.round((syncProgress.current / Math.max(syncProgress.total, 1)) * 100) : 6}%`"></div>
             </div>
           </div>
 
@@ -976,9 +1021,28 @@
                 </svg>
               </button>
               <button
+                x-show="selectedMessage?.folder === 'trash'"
+                x-cloak
+                type="button"
+                @click="restoreMessage(selectedMessage)"
+                :disabled="restoringMessage || deletingMessage"
+                aria-label="Restore email to Gmail Inbox"
+                title="Restore email to Gmail Inbox"
+                class="flex min-h-[40px] items-center gap-1.5 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 whitespace-nowrap"
+              >
+                <svg x-show="!restoringMessage" class="h-4 w-4 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3"/>
+                </svg>
+                <svg x-show="restoringMessage" x-cloak class="h-4 w-4 shrink-0 animate-spin text-emerald-200" fill="none" viewBox="0 0 24 24">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+                </svg>
+                <span x-text="restoringMessage ? 'Restoring…' : 'Restore'"></span>
+              </button>
+              <button
                 type="button"
                 @click="deleteMessage(selectedMessage)"
-                :disabled="deletingMessage"
+                :disabled="deletingMessage || restoringMessage"
                 :aria-label="selectedMessage?.folder === 'trash' ? 'Delete permanently from Gmail' : 'Move email to Gmail Trash'"
                 :title="selectedMessage?.folder === 'trash' ? 'Delete permanently from Gmail' : 'Move email to Gmail Trash'"
                 class="btn-glass flex h-10 w-10 items-center justify-center rounded-xl text-rose-300 hover:border-rose-400/30 hover:bg-rose-500/15 disabled:opacity-50"

@@ -25,6 +25,9 @@ window.mailPulseApp = function mailPulseApp() {
     socket: null,
     socketConnected: false,
     isSyncing: false,
+    syncAllActive: false,
+    cancellingSyncAll: false,
+    AUTO_SYNC_MIN_INTERVAL_MS: 5 * 60 * 1000,
     testingAccountId: null,
     syncProgress: { active: false, current: 0, total: 0, email: '' },
 
@@ -98,6 +101,9 @@ window.mailPulseApp = function mailPulseApp() {
     dragOverAccountId: null,
     pinningAccountIds: {},
     reorderingAccounts: false,
+    deletedAccounts: [],
+    loadingDeletedAccounts: false,
+    recoveringAccountId: null,
     messages: [],
     searchResults: [],
     stats: {
@@ -128,6 +134,7 @@ window.mailPulseApp = function mailPulseApp() {
     readerOpen: false,
     loadingMessage: false,
     deletingMessage: false,
+    restoringMessage: false,
     selectedMessage: null,
     readerMode: 'html',
 
@@ -186,6 +193,16 @@ window.mailPulseApp = function mailPulseApp() {
       open: false,
       requesting: false,
       clearing: false,
+      otpInput: '',
+      error: '',
+    },
+
+    permanentDelete: {
+      open: false,
+      requesting: false,
+      deleting: false,
+      account: null,
+      cachedMailCount: 0,
       otpInput: '',
       error: '',
     },
@@ -295,6 +312,14 @@ window.mailPulseApp = function mailPulseApp() {
       return `${pct.toFixed(1)}%`;
     },
 
+    get topToasts() {
+      return this.toasts.filter((t) => t.position === 'top');
+    },
+
+    get bottomToasts() {
+      return this.toasts.filter((t) => t.position !== 'top');
+    },
+
     init() {
       if (this._initialized) return;
       this._initialized = true;
@@ -306,7 +331,9 @@ window.mailPulseApp = function mailPulseApp() {
         const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
 
         if (e.key === 'Escape') {
-          if (this.cacheClear.open) {
+          if (this.permanentDelete.open) {
+            this.cancelPermanentDelete();
+          } else if (this.cacheClear.open) {
             this.cancelClearCache();
           } else if (this.confirmDeleteMessage.open) {
             this.confirmDeleteMessage.open = false;
@@ -587,10 +614,32 @@ window.mailPulseApp = function mailPulseApp() {
       });
       socket.on('account:deleted', (data) => {
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (Array.isArray(data.deletedAccounts)) this.deletedAccounts = data.deletedAccounts;
+        if (data.accountId) {
+          this.messages = this.messages.filter((m) => m.accountId !== data.accountId);
+          this.searchResults = this.searchResults.filter((m) => m.accountId !== data.accountId);
+          if (this.selectedMessage && this.selectedMessage.accountId === data.accountId) {
+            this.closeReader();
+          }
+        }
         if (this.activeView === 'account' && this.activeAccountId === data.accountId) {
           this.selectAllMails();
         }
         this.loadStats();
+      });
+      socket.on('account:recovered', (data) => {
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (Array.isArray(data.deletedAccounts)) this.deletedAccounts = data.deletedAccounts;
+        if (this.activeView === 'all' && !this.searchActive) {
+          this.loadAllMails();
+        }
+        this.loadStats();
+      });
+      socket.on('account:permanently-deleted', (data) => {
+        if (Array.isArray(data.deletedAccounts)) this.deletedAccounts = data.deletedAccounts;
+        if (this.settingsModalOpen) {
+          this.loadDbInfo();
+        }
       });
 
       socket.on('sync:start', () => {
@@ -628,6 +677,14 @@ window.mailPulseApp = function mailPulseApp() {
           this.feedError = data.error || 'Sync failed.';
         }
       });
+      socket.on('sync:cancelled', (data) => {
+        this.isSyncing = false;
+        this.syncAllActive = false;
+        this.cancellingSyncAll = false;
+        this.syncProgress.active = false;
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        this.loadStats();
+      });
 
       socket.on('message:patched', (data) => {
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
@@ -640,6 +697,19 @@ window.mailPulseApp = function mailPulseApp() {
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         this.messages = this.messages.filter((m) => m._id !== data.messageId);
         this.searchResults = this.searchResults.filter((m) => m._id !== data.messageId);
+        if (this.selectedMessage && this.selectedMessage._id === data.messageId) {
+          this.closeReader();
+        }
+        this.loadStats();
+      });
+      socket.on('message:restored', (data) => {
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        this.messages = this.messages.filter((m) => m._id !== data.messageId);
+        this.searchResults = this.searchResults.filter((m) => m._id !== data.messageId);
+        delete this._folderSynced['all:inbox'];
+        if (data.accountId) {
+          delete this._folderSynced[`${data.accountId}:inbox`];
+        }
         if (this.selectedMessage && this.selectedMessage._id === data.messageId) {
           this.closeReader();
         }
@@ -726,10 +796,11 @@ window.mailPulseApp = function mailPulseApp() {
         this.hasMoreHistory = false;
 
         const syncKey = `all:${folder}`;
-        if ((folder === 'spam' || folder === 'trash') && this.accounts.length > 0 && !this._folderSynced[syncKey]) {
+        const hasStaleAccount = this.accounts.some((acc) => !this.isAccountSyncedRecently(acc, folder));
+        if ((folder === 'spam' || folder === 'trash') && this.accounts.length > 0 && !this._folderSynced[syncKey] && hasStaleAccount) {
           this._folderSynced[syncKey] = true;
           this.loadingFeed = false;
-          await this.refreshAllAccounts(true);
+          await this.refreshAllAccounts(true, { manual: false });
         }
       } catch (err) {
         this.feedError = err.message;
@@ -794,7 +865,7 @@ window.mailPulseApp = function mailPulseApp() {
     async refreshCurrentView() {
       if (this.isSyncing) return;
       if (this.activeView === 'all') {
-        await this.refreshAllAccounts(false);
+        await this.refreshAllAccounts(false, { manual: true });
       } else if (this.activeAccountId) {
         await this.refreshAccount(this.activeAccountId, false);
       }
@@ -840,35 +911,71 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    async refreshAllAccounts(silentEmpty = false) {
+    isAccountSyncedRecently(acc, folder = this.activeFolder) {
+      if (!acc) return false;
+      const ts = folder === 'spam'
+        ? acc.lastSpamSyncedAt
+        : (folder === 'trash' ? acc.lastTrashSyncedAt : acc.lastSyncedAt);
+      if (!ts) return false;
+      const syncedMs = new Date(ts).getTime();
+      if (!Number.isFinite(syncedMs)) return false;
+      const elapsed = Date.now() - syncedMs;
+      return elapsed >= 0 && elapsed < this.AUTO_SYNC_MIN_INTERVAL_MS;
+    },
+
+    async refreshAllAccounts(silentEmpty = false, { manual = false } = {}) {
       if (this.accounts.length === 0) {
         if (!silentEmpty) this.openAddAccountModal();
         return;
       }
       const folder = this.activeFolder;
+      if (!manual && this.accounts.every((acc) => this.isAccountSyncedRecently(acc, folder))) {
+        this._folderSynced[`all:${folder}`] = true;
+        return;
+      }
       this.isSyncing = true;
+      this.syncAllActive = true;
+      this.cancellingSyncAll = false;
       this.feedError = '';
       try {
         const data = await this.apiFetch('/api/mails/refresh-all', {
           method: 'POST',
-          body: JSON.stringify({ folder }),
+          body: JSON.stringify({ folder, manual }),
         });
-        this._folderSynced[`all:${folder}`] = true;
+        if (!data.cancelled) {
+          this._folderSynced[`all:${folder}`] = true;
+        }
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         if (Array.isArray(data.messages)) this.messages = data.messages;
-        const failed = (data.results || []).filter((r) => !r.ok);
-        if (failed.length > 0) {
-          this.feedError = `${failed.length} account(s) could not sync: ${failed[0].error}`;
-        } else if (!silentEmpty) {
-          const folderText = folder === 'inbox' ? 'all accounts' : `${this.activeFolderLabel} across all accounts`;
-          this.pushToast(`Refreshed latest 3 emails from ${folderText}.`, 'success');
+        if (data.cancelled) {
+          this.pushToast('Sync cancelled.', 'info');
+        } else {
+          const failed = (data.results || []).filter((r) => !r.ok);
+          if (failed.length > 0) {
+            this.feedError = `${failed.length} account(s) could not sync: ${failed[0].error}`;
+          } else if (!silentEmpty) {
+            const folderText = folder === 'inbox' ? 'all accounts' : `${this.activeFolderLabel} across all accounts`;
+            this.pushToast(`Refreshed latest 3 emails from ${folderText}.`, 'success');
+          }
         }
         this.loadStats();
       } catch (err) {
         this.feedError = err.message;
       } finally {
         this.isSyncing = false;
+        this.syncAllActive = false;
+        this.cancellingSyncAll = false;
         this.syncProgress.active = false;
+      }
+    },
+
+    async cancelSyncAll() {
+      if (!this.syncAllActive || this.cancellingSyncAll) return;
+      this.cancellingSyncAll = true;
+      try {
+        await this.apiFetch('/api/mails/refresh-all/cancel', { method: 'POST' });
+      } catch {
+        // Keep cancelling state until active refresh-all request settles
       }
     },
 
@@ -1081,6 +1188,33 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
+    async restoreMessage(msg) {
+      if (!msg || this.restoringMessage || this.deletingMessage) return;
+      this.restoringMessage = true;
+      try {
+        const data = await this.apiFetch(`/api/messages/${encodeURIComponent(msg._id)}/restore`, { method: 'POST' });
+        this.messages = this.messages.filter((m) => m._id !== msg._id);
+        this.searchResults = this.searchResults.filter((m) => m._id !== msg._id);
+        delete this._folderSynced['all:inbox'];
+        if (msg.accountId) {
+          delete this._folderSynced[`${msg.accountId}:inbox`];
+        }
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        this.closeReader();
+        this.pushToast(
+          data.alreadyMissing
+            ? 'Email was already removed from Gmail Trash. Cleared from cache.'
+            : 'Moved email back to Gmail Inbox.',
+          'success',
+        );
+        this.loadStats();
+      } catch (err) {
+        this.pushToast(err.message, 'error');
+      } finally {
+        this.restoringMessage = false;
+      }
+    },
+
     // Account Add / Edit / Delete / Test
     openAddAccountModal() {
       this.accountFormError = '';
@@ -1188,11 +1322,19 @@ window.mailPulseApp = function mailPulseApp() {
       try {
         const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
         this.accounts = Array.isArray(data.accounts) ? data.accounts : [];
+        if (Array.isArray(data.deletedAccounts)) {
+          this.deletedAccounts = data.deletedAccounts;
+        }
+        this.messages = this.messages.filter((m) => m.accountId !== id);
+        this.searchResults = this.searchResults.filter((m) => m.accountId !== id);
+        if (this.selectedMessage && this.selectedMessage.accountId === id) {
+          this.closeReader();
+        }
         if (this.activeView === 'account' && this.activeAccountId === id) {
           this.selectAllMails();
         }
         this.loadStats();
-        this.pushToast('Account removed.', 'info');
+        this.pushToast('Account moved to Deleted Accounts. Recover it anytime from Settings.', 'info');
       } catch (err) {
         this.pushToast(err.message, 'error');
       }
@@ -1448,6 +1590,128 @@ window.mailPulseApp = function mailPulseApp() {
       this.settingsModalOpen = true;
       this.mobileDrawerOpen = false;
       this.loadDbInfo();
+      this.loadDeletedAccounts();
+    },
+
+    async loadDeletedAccounts() {
+      this.loadingDeletedAccounts = true;
+      try {
+        const data = await this.apiFetch('/api/accounts/deleted');
+        this.deletedAccounts = Array.isArray(data.deletedAccounts) ? data.deletedAccounts : [];
+      } catch {
+        // Keep current list on transient error
+      } finally {
+        this.loadingDeletedAccounts = false;
+      }
+    },
+
+    async recoverAccount(acc) {
+      if (!acc || this.recoveringAccountId) return;
+      this.recoveringAccountId = acc.id;
+      try {
+        const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(acc.id)}/recover`, {
+          method: 'POST',
+        });
+        if (Array.isArray(data.accounts)) {
+          this.accounts = data.accounts;
+        }
+        if (Array.isArray(data.deletedAccounts)) {
+          this.deletedAccounts = data.deletedAccounts;
+        } else {
+          this.deletedAccounts = this.deletedAccounts.filter((item) => item.id !== acc.id);
+        }
+        if (this.activeView === 'all' && !this.searchActive) {
+          this.loadAllMails();
+        }
+        this.loadStats();
+        this.pushToast(`Recovered ${acc.label || acc.email}.`, 'success');
+      } catch (err) {
+        this.pushToast(err.message, 'error');
+      } finally {
+        this.recoveringAccountId = null;
+      }
+    },
+
+    async requestPermanentDeleteOtp(acc) {
+      const target = acc || this.permanentDelete.account;
+      if (!target || this.permanentDelete.requesting || this.permanentDelete.deleting) return;
+      this.permanentDelete.requesting = true;
+      this.permanentDelete.account = target;
+      this.permanentDelete.error = '';
+      try {
+        const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(target.id)}/delete-otp`, {
+          method: 'POST',
+        });
+        this.permanentDelete = {
+          open: true,
+          requesting: false,
+          deleting: false,
+          account: target,
+          cachedMailCount: Number(data.cachedMailCount ?? target.indexedCount ?? 0),
+          otpInput: '',
+          error: '',
+        };
+        this.pushToast(`Delete account OTP for ${target.email}: ${data.otp} (valid for 2m)`, 'info', 15000, 'top');
+        this.$nextTick(() => {
+          if (this.$refs.permDeleteOtpInput) this.$refs.permDeleteOtpInput.focus();
+        });
+      } catch (err) {
+        this.permanentDelete.requesting = false;
+        this.pushToast(err.message, 'error', 5000, 'top');
+      }
+    },
+
+    cancelPermanentDelete(force = false) {
+      if (this.permanentDelete.deleting && !force) return;
+      this.permanentDelete = {
+        open: false,
+        requesting: false,
+        deleting: false,
+        account: null,
+        cachedMailCount: 0,
+        otpInput: '',
+        error: '',
+      };
+    },
+
+    async executePermanentDelete() {
+      const target = this.permanentDelete.account;
+      if (!target || this.permanentDelete.deleting) return;
+      const otp = String(this.permanentDelete.otpInput || '').replace(/\D+/g, '').slice(0, 4);
+      if (otp.length !== 4) {
+        this.permanentDelete.error = 'Please enter the 4-digit OTP code.';
+        return;
+      }
+      this.permanentDelete.deleting = true;
+      this.permanentDelete.error = '';
+      try {
+        const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(target.id)}/permanent-delete`, {
+          method: 'POST',
+          body: JSON.stringify({ otp }),
+        });
+        if (Array.isArray(data.deletedAccounts)) {
+          this.deletedAccounts = data.deletedAccounts;
+        } else {
+          this.deletedAccounts = this.deletedAccounts.filter((item) => item.id !== target.id);
+        }
+        if (data.dbInfo) {
+          this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
+        }
+        const removedMsgs = Number(data.deletedMessagesCount || 0);
+        this.cancelPermanentDelete(true);
+        this.pushToast(
+          removedMsgs > 0
+            ? `Permanently deleted ${target.email} and ${removedMsgs} cached email(s).`
+            : `Permanently deleted ${target.email}.`,
+          'success',
+          5000,
+          'top',
+        );
+      } catch (err) {
+        this.permanentDelete.error = err.message;
+      } finally {
+        this.permanentDelete.deleting = false;
+      }
     },
 
     async loadDbInfo() {
@@ -1534,9 +1798,9 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    pushToast(message, type = 'info', durationMs = 4200) {
+    pushToast(message, type = 'info', durationMs = 4200, position = 'bottom') {
       const id = ++this._toastSeq;
-      this.toasts.push({ id, message, type });
+      this.toasts.push({ id, message, type, position });
       setTimeout(() => this.dismissToast(id), durationMs);
     },
 

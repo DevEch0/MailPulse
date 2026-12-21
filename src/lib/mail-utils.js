@@ -257,6 +257,15 @@ function isLikelyYearOnly(code, context) {
 }
 
 const MAX_PINNED_ACCOUNTS = 3;
+const AUTO_SYNC_MIN_INTERVAL_MS = 5 * 60 * 1000;
+
+function isSyncedRecently(isoTimestamp, windowMs = AUTO_SYNC_MIN_INTERVAL_MS, nowMs = Date.now()) {
+  if (!isoTimestamp) return false;
+  const syncedMs = new Date(isoTimestamp).getTime();
+  if (!Number.isFinite(syncedMs)) return false;
+  const elapsed = Number(nowMs) - syncedMs;
+  return elapsed >= 0 && elapsed < Number(windowMs);
+}
 
 function toTimestampOrMax(value) {
   if (!value) return Number.MAX_SAFE_INTEGER;
@@ -294,6 +303,24 @@ function sortAccountsForDisplay(accounts) {
   return list;
 }
 
+function isAccountDeleted(account) {
+  return Boolean(account && account.deleted === true);
+}
+
+function sortDeletedAccounts(accounts) {
+  if (!Array.isArray(accounts)) return [];
+  const list = [...accounts];
+  list.sort((a, b) => {
+    const aMs = a && a.deletedAt ? new Date(a.deletedAt).getTime() : 0;
+    const bMs = b && b.deletedAt ? new Date(b.deletedAt).getTime() : 0;
+    const safeA = Number.isFinite(aMs) ? aMs : 0;
+    const safeB = Number.isFinite(bMs) ? bMs : 0;
+    if (safeB !== safeA) return safeB - safeA;
+    return String((a && a.email) || '').localeCompare(String((b && b.email) || ''));
+  });
+  return list;
+}
+
 function sanitizeAccountForClient(account) {
   if (!account) return null;
   const sortOrderNum = account.sortOrder === null || account.sortOrder === undefined || account.sortOrder === ''
@@ -310,6 +337,8 @@ function sanitizeAccountForClient(account) {
     hasPassword: Boolean(account.encryptedAppPassword),
     status: account.status || 'idle',
     lastSyncedAt: account.lastSyncedAt || null,
+    lastSpamSyncedAt: account.lastSpamSyncedAt || null,
+    lastTrashSyncedAt: account.lastTrashSyncedAt || null,
     lastError: account.lastError || null,
     totalMessages: Number(account.totalMessages || 0),
     unreadCount: Number(account.unreadCount || 0),
@@ -317,6 +346,8 @@ function sanitizeAccountForClient(account) {
     pinned: Boolean(account.pinned),
     pinnedAt: account.pinnedAt || null,
     sortOrder: Number.isFinite(sortOrderNum) ? sortOrderNum : null,
+    deleted: Boolean(account.deleted),
+    deletedAt: account.deletedAt || null,
     createdAt: account.createdAt || null,
     updatedAt: account.updatedAt || null,
   };
@@ -456,7 +487,11 @@ module.exports = {
   buildSnippet,
   extractOtpCodes,
   MAX_PINNED_ACCOUNTS,
+  AUTO_SYNC_MIN_INTERVAL_MS,
+  isSyncedRecently,
+  isAccountDeleted,
   sortAccountsForDisplay,
+  sortDeletedAccounts,
   sanitizeAccountForClient,
   sanitizeMessageSummary,
   mergeLatestPerAccount,
