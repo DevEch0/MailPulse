@@ -13,7 +13,63 @@ const ACCOUNT_COLORS = [
   '#a3e635', // lime
 ];
 
+const MAIL_FOLDERS = ['inbox', 'spam', 'trash'];
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function normalizeFolder(folder) {
+  const val = String(folder || '').trim().toLowerCase();
+  if (val === 'spam' || val === 'junk') return 'spam';
+  if (val === 'trash' || val === 'bin' || val === 'deleted') return 'trash';
+  return 'inbox';
+}
+
+function buildMessageId(accountId, folder, uid) {
+  const safeFolder = normalizeFolder(folder);
+  if (safeFolder === 'inbox') {
+    return `message:${accountId}:${uid}`;
+  }
+  return `message:${accountId}:${safeFolder}:${uid}`;
+}
+
+function resolveFolderFilter(filter) {
+  const val = String(filter || 'all').trim().toLowerCase();
+  if (val === 'spam') return { folder: 'spam' };
+  if (val === 'trash' || val === 'deleted') return { folder: 'trash' };
+  if (val === 'unread') return { folder: 'inbox', seen: false };
+  if (val === 'starred') return { folder: 'inbox', flagged: true };
+  return { folder: 'inbox' };
+}
+
+function findSpecialFolderPath(mailboxes, targetFolder) {
+  const safeFolder = normalizeFolder(targetFolder);
+  if (safeFolder === 'inbox') return 'INBOX';
+  if (!Array.isArray(mailboxes) || mailboxes.length === 0) return null;
+
+  const selectable = mailboxes.filter((mb) => {
+    if (!mb || typeof mb.path !== 'string' || !mb.path.trim()) return false;
+    const flags = mb.flags instanceof Set ? Array.from(mb.flags) : (Array.isArray(mb.flags) ? mb.flags : []);
+    return !flags.some((f) => String(f).toLowerCase() === '\\noselect');
+  });
+
+  if (safeFolder === 'spam') {
+    const bySpecial = selectable.find((mb) => String(mb.specialUse || '').toLowerCase() === '\\junk');
+    if (bySpecial) return bySpecial.path;
+    const names = new Set(['[gmail]/spam', 'spam', 'junk', 'junk e-mail', 'junk email', 'bulk mail', 'bulk']);
+    const byName = selectable.find((mb) => names.has(mb.path.toLowerCase()) || names.has(String(mb.name || '').toLowerCase()));
+    return byName ? byName.path : null;
+  }
+
+  if (safeFolder === 'trash') {
+    const bySpecial = selectable.find((mb) => String(mb.specialUse || '').toLowerCase() === '\\trash');
+    if (bySpecial) return bySpecial.path;
+    const names = new Set(['[gmail]/trash', '[gmail]/bin', 'trash', 'bin', 'deleted items', 'deleted messages', 'deleted']);
+    const byName = selectable.find((mb) => names.has(mb.path.toLowerCase()) || names.has(String(mb.name || '').toLowerCase()));
+    return byName ? byName.path : null;
+  }
+
+  return null;
+}
 
 function isValidEmail(email) {
   if (typeof email !== 'string') return false;
@@ -231,6 +287,7 @@ function sanitizeMessageSummary(msg, accountMap = null) {
     accountLabel: acc ? acc.label : (msg.accountLabel || ''),
     accountColor: acc ? acc.color : (msg.accountColor || '#22d3ee'),
     uid: msg.uid,
+    folder: normalizeFolder(msg.folder),
     subject: msg.subject || '(No Subject)',
     fromName: msg.fromName || '',
     fromAddress: msg.fromAddress || 'unknown',
@@ -338,6 +395,11 @@ function isAllowedCorsOrigin(origin, allowedSet) {
 
 module.exports = {
   ACCOUNT_COLORS,
+  MAIL_FOLDERS,
+  normalizeFolder,
+  buildMessageId,
+  resolveFolderFilter,
+  findSpecialFolderPath,
   isValidEmail,
   normalizeAppPassword,
   pickAccountColor,

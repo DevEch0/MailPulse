@@ -7,6 +7,9 @@ const {
   extractOtpCodes,
   assertPublicImapHost,
   sanitizeImapPort,
+  normalizeFolder,
+  buildMessageId,
+  findSpecialFolderPath,
 } = require('./mail-utils');
 
 const MAX_STORED_TEXT_CHARS = 32000; // ~32 KB per message to protect Atlas M0 512 MB limit
@@ -60,7 +63,15 @@ async function createImapClient(account, password) {
   return client;
 }
 
-async function parseImapMessage(account, msg) {
+async function resolveMailboxPath(client, folder = 'inbox') {
+  const safeFolder = normalizeFolder(folder);
+  if (safeFolder === 'inbox') return 'INBOX';
+  const mailboxes = await client.list();
+  return findSpecialFolderPath(mailboxes, safeFolder);
+}
+
+async function parseImapMessage(account, msg, folder = 'inbox') {
+  const safeFolder = normalizeFolder(folder);
   const parsed = msg.source ? await simpleParser(msg.source) : null;
   const fromObj = parsed && parsed.from && parsed.from.value && parsed.from.value[0]
     ? parsed.from.value[0]
@@ -91,12 +102,13 @@ async function parseImapMessage(account, msg) {
   const otpCodes = extractOtpCodes(subject, fullText.slice(0, 12000) || snippetSource.slice(0, 12000));
 
   return {
-    _id: `message:${account.id}:${msg.uid}`,
+    _id: buildMessageId(account.id, safeFolder, msg.uid),
     type: 'message',
     accountId: account.id,
     accountEmail: account.email,
+    folder: safeFolder,
     uid: Number(msg.uid),
-    messageId: (parsed && parsed.messageId) || (msg.envelope && msg.envelope.messageId) || `${account.id}:${msg.uid}`,
+    messageId: (parsed && parsed.messageId) || (msg.envelope && msg.envelope.messageId) || `${account.id}:${safeFolder}:${msg.uid}`,
     subject: String(subject).trim().slice(0, 300) || '(No Subject)',
     fromName: String(fromObj.name || '').trim().slice(0, 120),
     fromAddress: String(fromObj.address || 'unknown').trim().slice(0, 200),
@@ -136,17 +148,23 @@ async function verifyImapConnection(account, plainPassword = null) {
   }
 }
 
-async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3 } = {}) {
+async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3, folder = 'inbox' } = {}) {
+  const safeFolder = normalizeFolder(folder);
   const password = decryptSecret(account.encryptedAppPassword);
   const client = await createImapClient(account, password);
 
   try {
     await client.connect();
-    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    const mailboxPath = await resolveMailboxPath(client, safeFolder);
+    if (!mailboxPath) {
+      return { messages: [], totalMessages: 0, hasMoreOnServer: false, folderNotFound: true, mailboxPath: null };
+    }
+
+    const lock = await client.getMailboxLock(mailboxPath, { readOnly: true });
     try {
       const totalMessages = Number(client.mailbox ? client.mailbox.exists : 0);
       if (totalMessages === 0) {
-        return { messages: [], totalMessages: 0, hasMoreOnServer: false };
+        return { messages: [], totalMessages: 0, hasMoreOnServer: false, mailboxPath };
       }
 
       const uidsRaw = await client.search({ all: true }, { uid: true });
@@ -162,12 +180,12 @@ async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3 } = 
       const hasMoreOnServer = filtered.length > limit;
 
       if (targetUids.length === 0) {
-        return { messages: [], totalMessages: descUids.length, hasMoreOnServer: false };
+        return { messages: [], totalMessages: descUids.length, hasMoreOnServer: false, mailboxPath };
       }
 
       const fetched = [];
       for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
-        const doc = await parseImapMessage(account, msg);
+        const doc = await parseImapMessage(account, msg, safeFolder);
         fetched.push(doc);
       }
 
@@ -176,6 +194,7 @@ async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3 } = 
         messages: fetched,
         totalMessages: descUids.length,
         hasMoreOnServer,
+        mailboxPath,
       };
     } finally {
       lock.release();
@@ -189,7 +208,8 @@ async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3 } = 
   }
 }
 
-async function searchMessagesOnImap(account, query, limit = 20) {
+async function searchMessagesOnImap(account, query, limit = 20, folder = 'inbox') {
+  const safeFolder = normalizeFolder(folder);
   const password = decryptSecret(account.encryptedAppPassword);
   const client = await createImapClient(account, password);
   const safeQuery = String(query || '').trim().slice(0, 120);
@@ -197,7 +217,10 @@ async function searchMessagesOnImap(account, query, limit = 20) {
 
   try {
     await client.connect();
-    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    const mailboxPath = await resolveMailboxPath(client, safeFolder);
+    if (!mailboxPath) return [];
+
+    const lock = await client.getMailboxLock(mailboxPath, { readOnly: true });
     try {
       const uidsRaw = await client.search(
         {
@@ -217,11 +240,62 @@ async function searchMessagesOnImap(account, query, limit = 20) {
 
       const fetched = [];
       for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
-        const doc = await parseImapMessage(account, msg);
+        const doc = await parseImapMessage(account, msg, safeFolder);
         fetched.push(doc);
       }
       fetched.sort((a, b) => b.timestamp - a.timestamp);
       return fetched;
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
+async function deleteMessageOnImap(account, uid, folder = 'inbox') {
+  const safeFolder = normalizeFolder(folder);
+  const numericUid = Number(uid);
+  if (!Number.isFinite(numericUid) || numericUid <= 0) {
+    throw new Error('Invalid message UID.');
+  }
+
+  const password = decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+
+  try {
+    await client.connect();
+    const mailboxes = await client.list();
+    const sourcePath = safeFolder === 'inbox' ? 'INBOX' : findSpecialFolderPath(mailboxes, safeFolder);
+    if (!sourcePath) {
+      return { ok: true, action: 'deleted_permanently', alreadyMissing: true, mailbox: null };
+    }
+    const trashPath = findSpecialFolderPath(mailboxes, 'trash');
+
+    const lock = await client.getMailboxLock(sourcePath, { readOnly: false });
+    try {
+      const exists = await client.fetchOne(String(numericUid), { uid: true }, { uid: true });
+      if (!exists) {
+        return { ok: true, action: safeFolder === 'trash' ? 'deleted_permanently' : 'moved_to_trash', alreadyMissing: true, mailbox: sourcePath };
+      }
+
+      if (safeFolder === 'trash' || !trashPath || trashPath === sourcePath) {
+        const deleted = await client.messageDelete(String(numericUid), { uid: true });
+        if (!deleted) {
+          throw new Error('Could not permanently delete this message on Gmail.');
+        }
+        return { ok: true, action: 'deleted_permanently', alreadyMissing: false, mailbox: sourcePath };
+      }
+
+      const moved = await client.messageMove(String(numericUid), trashPath, { uid: true });
+      if (!moved) {
+        throw new Error('Could not move this message to Gmail Trash.');
+      }
+      return { ok: true, action: 'moved_to_trash', alreadyMissing: false, mailbox: sourcePath, trashMailbox: trashPath };
     } finally {
       lock.release();
     }
@@ -239,4 +313,5 @@ module.exports = {
   verifyImapConnection,
   fetchMessagesFromImap,
   searchMessagesOnImap,
+  deleteMessageOnImap,
 };

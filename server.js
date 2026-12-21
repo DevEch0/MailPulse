@@ -30,12 +30,15 @@ const {
   paginateHistoryChunk,
   parseCorsOrigins,
   isAllowedCorsOrigin,
+  normalizeFolder,
+  resolveFolderFilter,
 } = require('./src/lib/mail-utils');
 const {
   formatImapError,
   verifyImapConnection,
   fetchMessagesFromImap,
   searchMessagesOnImap,
+  deleteMessageOnImap,
 } = require('./src/lib/imap-service');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -147,8 +150,25 @@ async function startServer() {
 
   // Gmail IMAP rate-limit & concurrency guards
   const syncInFlight = new Set(); // accountId
-  const lastSyncAttemptAt = new Map(); // accountId -> timestamp ms
-  const lastLiveSearchAt = new Map(); // accountId -> timestamp ms
+  const lastSyncAttemptAt = new Map(); // `${accountId}:${folder}` -> timestamp ms
+  const lastLiveSearchAt = new Map(); // `${accountId}:${folder}` -> timestamp ms
+
+  function buildFolderDbFilter(accountId, filter = 'all') {
+    const resolved = resolveFolderFilter(filter);
+    const dbFilter = { type: 'message' };
+    if (accountId) {
+      dbFilter.accountId = accountId;
+    }
+    if (resolved.folder === 'inbox') {
+      // Match both tagged 'inbox' docs and legacy cached docs missing the folder field
+      dbFilter.folder = { $in: ['inbox', null] };
+    } else {
+      dbFilter.folder = resolved.folder;
+    }
+    if (resolved.seen !== undefined) dbFilter.seen = resolved.seen;
+    if (resolved.flagged !== undefined) dbFilter.flagged = resolved.flagged;
+    return { dbFilter, folder: resolved.folder };
+  }
 
   function invalidateDataCaches() {
     accountsCache = { data: null, expiresAt: 0 };
@@ -399,9 +419,10 @@ async function startServer() {
     const accounts = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
     const enriched = await Promise.all(
       accounts.map(async (acc) => {
+        const inboxFilter = { type: 'message', accountId: acc.id, folder: { $in: ['inbox', null] } };
         const [indexedCount, unreadCount] = await Promise.all([
-          col.countDocuments({ type: 'message', accountId: acc.id }),
-          col.countDocuments({ type: 'message', accountId: acc.id, seen: false }),
+          col.countDocuments(inboxFilter),
+          col.countDocuments({ ...inboxFilter, seen: false }),
         ]);
         return sanitizeAccountForClient({
           ...acc,
@@ -429,13 +450,18 @@ async function startServer() {
     return map;
   }
 
-  async function pruneOldMessagesIfNeeded(accountId) {
-    const total = await col.countDocuments({ type: 'message', accountId });
+  async function pruneOldMessagesIfNeeded(accountId, folder = 'inbox') {
+    const safeFolder = normalizeFolder(folder);
+    const folderFilter = safeFolder === 'inbox'
+      ? { type: 'message', accountId, folder: { $in: ['inbox', null] } }
+      : { type: 'message', accountId, folder: safeFolder };
+
+    const total = await col.countDocuments(folderFilter);
     if (total <= MAX_CACHED_MESSAGES_PER_ACCOUNT) return 0;
 
     const toRemove = total - MAX_CACHED_MESSAGES_PER_ACCOUNT;
     const oldest = await col.find(
-      { type: 'message', accountId },
+      folderFilter,
       { sort: { uid: 1 }, limit: toRemove, projection: { _id: 1 } },
     );
     if (oldest.length === 0) return 0;
@@ -444,7 +470,7 @@ async function startServer() {
     return ids.length;
   }
 
-  async function upsertParsedMessages(account, messages) {
+  async function upsertParsedMessages(account, messages, folder = 'inbox') {
     if (!Array.isArray(messages) || messages.length === 0) return 0;
 
     const ids = messages.map((m) => m._id);
@@ -491,17 +517,20 @@ async function startServer() {
       await col.bulkWrite(ops, { ordered: false });
     }
     if (inserted > 0) {
-      await pruneOldMessagesIfNeeded(account.id);
+      await pruneOldMessagesIfNeeded(account.id, folder);
     }
     return inserted;
   }
 
-  async function syncAccountLatest(account, limit = 3, { force = false } = {}) {
+  async function syncAccountLatest(account, limit = 3, { force = false, folder = 'inbox' } = {}) {
+    const safeFolder = normalizeFolder(folder);
+    const cooldownKey = `${account.id}:${safeFolder}`;
+
     if (syncInFlight.has(account.id)) {
       return { ok: true, skipped: true, reason: 'Sync already in progress.' };
     }
 
-    const lastAttempt = lastSyncAttemptAt.get(account.id) || 0;
+    const lastAttempt = lastSyncAttemptAt.get(cooldownKey) || 0;
     const elapsed = Date.now() - lastAttempt;
     if (!force && elapsed < SYNC_COOLDOWN_MS) {
       const waitSec = Math.ceil((SYNC_COOLDOWN_MS - elapsed) / 1000);
@@ -513,25 +542,31 @@ async function startServer() {
     }
 
     syncInFlight.add(account.id);
-    lastSyncAttemptAt.set(account.id, Date.now());
-    io.to('admin').emit('sync:start', { accountId: account.id, email: account.email, scope: 'latest' });
+    lastSyncAttemptAt.set(cooldownKey, Date.now());
+    io.to('admin').emit('sync:start', { accountId: account.id, email: account.email, scope: 'latest', folder: safeFolder });
 
     try {
-      const result = await fetchMessagesFromImap(account, { limit });
-      const newCount = await upsertParsedMessages(account, result.messages);
+      const result = await fetchMessagesFromImap(account, { limit, folder: safeFolder });
+      const newCount = await upsertParsedMessages(account, result.messages, safeFolder);
       const nowIso = new Date().toISOString();
+
+      const accountUpdates = {
+        status: 'synced',
+        lastError: null,
+        updatedAt: nowIso,
+      };
+      if (safeFolder === 'inbox') {
+        accountUpdates.lastSyncedAt = nowIso;
+        accountUpdates.totalMessages = result.totalMessages;
+      } else if (safeFolder === 'spam') {
+        accountUpdates.spamTotalMessages = result.totalMessages;
+      } else if (safeFolder === 'trash') {
+        accountUpdates.trashTotalMessages = result.totalMessages;
+      }
 
       await col.updateOne(
         { _id: `account:${account.id}` },
-        {
-          $set: {
-            status: 'synced',
-            lastSyncedAt: nowIso,
-            lastError: null,
-            totalMessages: result.totalMessages,
-            updatedAt: nowIso,
-          },
-        },
+        { $set: accountUpdates },
       );
 
       invalidateDataCaches();
@@ -539,6 +574,7 @@ async function startServer() {
       io.to('admin').emit('sync:complete', {
         accountId: account.id,
         email: account.email,
+        folder: safeFolder,
         newCount,
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
@@ -548,6 +584,7 @@ async function startServer() {
 
       return {
         ok: true,
+        folder: safeFolder,
         newCount,
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
@@ -570,6 +607,7 @@ async function startServer() {
       io.to('admin').emit('sync:error', {
         accountId: account.id,
         email: account.email,
+        folder: safeFolder,
         error: message,
         accounts,
       });
@@ -959,7 +997,9 @@ async function startServer() {
       updates.encryptedAppPassword = encryptSecret(rawNewPassword);
       updates.lastError = null;
       updates.status = 'idle';
-      lastSyncAttemptAt.delete(id); // Allow immediate retry with new password
+      for (const key of Array.from(lastSyncAttemptAt.keys())) {
+        if (key === id || key.startsWith(`${id}:`)) lastSyncAttemptAt.delete(key);
+      }
     }
 
     await col.updateOne({ _id: `account:${id}` }, { $set: updates });
@@ -981,8 +1021,12 @@ async function startServer() {
 
     await col.deleteOne({ _id: `account:${id}` });
     await col.deleteMany({ type: 'message', accountId: id });
-    lastSyncAttemptAt.delete(id);
-    lastLiveSearchAt.delete(id);
+    for (const key of Array.from(lastSyncAttemptAt.keys())) {
+      if (key === id || key.startsWith(`${id}:`)) lastSyncAttemptAt.delete(key);
+    }
+    for (const key of Array.from(lastLiveSearchAt.keys())) {
+      if (key === id || key.startsWith(`${id}:`)) lastLiveSearchAt.delete(key);
+    }
     invalidateDataCaches();
 
     const accounts = await getAccountsWithCounts(true);
@@ -1039,9 +1083,7 @@ async function startServer() {
       : null;
     const filter = String(req.query.filter || 'all');
 
-    const dbFilter = { type: 'message', accountId: id };
-    if (filter === 'unread') dbFilter.seen = false;
-    else if (filter === 'starred') dbFilter.flagged = true;
+    const { dbFilter, folder } = buildFolderDbFilter(id, filter);
     if (beforeUid !== null && Number.isFinite(beforeUid)) {
       dbFilter.uid = { $lt: beforeUid };
     }
@@ -1056,11 +1098,16 @@ async function startServer() {
     const oldestUid = items.length > 0 ? Number(items[items.length - 1].uid) : null;
 
     const accountMap = await getAccountMap();
-    const cachedCount = await col.countDocuments({ type: 'message', accountId: id });
-    const hasMoreOnServer = Number(account.totalMessages || 0) > cachedCount;
+    const { dbFilter: folderCountFilter } = buildFolderDbFilter(id, folder === 'inbox' ? 'all' : folder);
+    const cachedCount = await col.countDocuments(folderCountFilter);
+    const serverTotal = folder === 'spam'
+      ? Number(account.spamTotalMessages || 0)
+      : (folder === 'trash' ? Number(account.trashTotalMessages || 0) : Number(account.totalMessages || 0));
+    const hasMoreOnServer = serverTotal > cachedCount;
 
     res.json({
       account: sanitizeAccountForClient(account),
+      folder,
       messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
       oldestUid,
       hasMoreCached,
@@ -1077,11 +1124,13 @@ async function startServer() {
 
     const limit = Math.min(Math.max(Number(req.body.limit) || 3, 1), 25);
     const force = Boolean(req.body.force);
-    const syncResult = await syncAccountLatest(account, limit, { force });
+    const folder = normalizeFolder(req.body.folder);
+    const syncResult = await syncAccountLatest(account, limit, { force, folder });
     const updatedAcc = await col.findOne({ _id: `account:${id}` });
 
+    const { dbFilter } = buildFolderDbFilter(id, folder === 'inbox' ? 'all' : folder);
     const rows = await col.find(
-      { type: 'message', accountId: id },
+      dbFilter,
       { sort: { uid: -1 }, limit: limit + 1, projection: MESSAGE_SUMMARY_PROJECTION },
     );
     const hasMore = rows.length > limit || Boolean(syncResult.hasMoreOnServer);
@@ -1092,6 +1141,7 @@ async function startServer() {
 
     res.status(syncResult.ok ? 200 : 502).json({
       ok: syncResult.ok,
+      folder,
       cached: Boolean(syncResult.cached),
       skipped: Boolean(syncResult.skipped),
       reason: syncResult.reason || null,
@@ -1113,11 +1163,13 @@ async function startServer() {
     }
 
     const chunkSize = Math.min(Math.max(Number(req.body.limit) || 10, 1), 30);
+    const folder = normalizeFolder(req.body.folder);
     const beforeUid = req.body.beforeUid !== undefined && req.body.beforeUid !== null && req.body.beforeUid !== ''
       ? Number(req.body.beforeUid)
       : null;
 
-    const cachedFilter = { type: 'message', accountId: id };
+    const { dbFilter: cachedFilter } = buildFolderDbFilter(id, folder === 'inbox' ? 'all' : folder);
+    const { dbFilter: countFilter } = buildFolderDbFilter(id, folder === 'inbox' ? 'all' : folder);
     if (beforeUid !== null && Number.isFinite(beforeUid)) {
       cachedFilter.uid = { $lt: beforeUid };
     }
@@ -1130,10 +1182,14 @@ async function startServer() {
 
     if (cachedRows.length >= chunkSize) {
       const items = cachedRows.slice(0, chunkSize);
-      const totalCached = await col.countDocuments({ type: 'message', accountId: id });
-      const serverMore = Number(account.totalMessages || 0) > totalCached;
+      const totalCached = await col.countDocuments(countFilter);
+      const serverTotal = folder === 'spam'
+        ? Number(account.spamTotalMessages || 0)
+        : (folder === 'trash' ? Number(account.trashTotalMessages || 0) : Number(account.totalMessages || 0));
+      const serverMore = serverTotal > totalCached;
       return res.json({
         ok: true,
+        folder,
         source: 'cache',
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
         oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
@@ -1146,22 +1202,24 @@ async function startServer() {
     }
 
     syncInFlight.add(id);
-    io.to('admin').emit('sync:start', { accountId: id, email: account.email, scope: 'history' });
+    io.to('admin').emit('sync:start', { accountId: id, email: account.email, scope: 'history', folder });
     try {
-      const result = await fetchMessagesFromImap(account, { beforeUid, limit: chunkSize });
-      await upsertParsedMessages(account, result.messages);
-      await col.updateOne(
-        { _id: `account:${id}` },
-        {
-          $set: {
-            status: 'synced',
-            lastSyncedAt: new Date().toISOString(),
-            lastError: null,
-            totalMessages: result.totalMessages,
-            updatedAt: new Date().toISOString(),
-          },
-        },
-      );
+      const result = await fetchMessagesFromImap(account, { beforeUid, limit: chunkSize, folder });
+      await upsertParsedMessages(account, result.messages, folder);
+      const updates = {
+        status: 'synced',
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      };
+      if (folder === 'inbox') {
+        updates.lastSyncedAt = updates.updatedAt;
+        updates.totalMessages = result.totalMessages;
+      } else if (folder === 'spam') {
+        updates.spamTotalMessages = result.totalMessages;
+      } else if (folder === 'trash') {
+        updates.trashTotalMessages = result.totalMessages;
+      }
+      await col.updateOne({ _id: `account:${id}` }, { $set: updates });
       invalidateDataCaches();
 
       const accounts = await getAccountsWithCounts(true);
@@ -1169,6 +1227,7 @@ async function startServer() {
         accountId: id,
         email: account.email,
         scope: 'history',
+        folder,
         loadedCount: result.messages.length,
         hasMoreOnServer: result.hasMoreOnServer,
         accounts,
@@ -1183,6 +1242,7 @@ async function startServer() {
 
       return res.json({
         ok: true,
+        folder,
         source: 'imap',
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
         oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
@@ -1191,10 +1251,11 @@ async function startServer() {
       });
     } catch (err) {
       const error = formatImapError(err);
-      io.to('admin').emit('sync:error', { accountId: id, email: account.email, error });
+      io.to('admin').emit('sync:error', { accountId: id, email: account.email, folder, error });
       const items = cachedRows.slice(0, chunkSize);
       return res.status(items.length > 0 ? 200 : 502).json({
         ok: items.length > 0,
+        folder,
         source: 'cache',
         error,
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
@@ -1218,9 +1279,7 @@ async function startServer() {
 
     const perAccountLists = await Promise.all(
       accounts.map((acc) => {
-        const dbFilter = { type: 'message', accountId: acc.id };
-        if (filter === 'unread') dbFilter.seen = false;
-        else if (filter === 'starred') dbFilter.flagged = true;
+        const { dbFilter } = buildFolderDbFilter(acc.id, filter);
         return col.find(dbFilter, {
           sort: { timestamp: -1 },
           limit: perAccount,
@@ -1235,10 +1294,12 @@ async function startServer() {
       messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
       accounts,
       perAccount,
+      folder: resolveFolderFilter(filter).folder,
     });
   });
 
-  app.post('/api/mails/refresh-all', requireAuth, async (_req, res) => {
+  app.post('/api/mails/refresh-all', requireAuth, async (req, res) => {
+    const folder = normalizeFolder(req.body && req.body.folder);
     const accountsRaw = await col.find({ type: 'account' }, { sort: { createdAt: 1 } });
     const results = [];
     for (let i = 0; i < accountsRaw.length; i++) {
@@ -1248,8 +1309,9 @@ async function startServer() {
         total: accountsRaw.length,
         email: acc.email,
         accountId: acc.id,
+        folder,
       });
-      const r = await syncAccountLatest(acc, 3);
+      const r = await syncAccountLatest(acc, 3, { folder });
       results.push({ accountId: acc.id, email: acc.email, ...r });
       // Small stagger between accounts to avoid hitting Gmail IMAP burst throttling
       if (i < accountsRaw.length - 1 && !r.cached && !r.skipped) {
@@ -1262,17 +1324,19 @@ async function startServer() {
       accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
     );
     const perAccountLists = await Promise.all(
-      accounts.map((acc) =>
-        col.find(
-          { type: 'message', accountId: acc.id },
+      accounts.map((acc) => {
+        const { dbFilter } = buildFolderDbFilter(acc.id, folder === 'inbox' ? 'all' : folder);
+        return col.find(
+          dbFilter,
           { sort: { timestamp: -1 }, limit: 3, projection: MESSAGE_SUMMARY_PROJECTION },
-        ),
-      ),
+        );
+      }),
     );
     const merged = mergeLatestPerAccount(perAccountLists.flat(), 3);
 
     res.json({
       ok: true,
+      folder,
       results,
       accounts,
       messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
@@ -1330,11 +1394,73 @@ async function startServer() {
 
   app.delete('/api/messages/:id', requireAuth, async (req, res) => {
     const msgId = String(req.params.id || '');
-    await col.deleteOne({ _id: msgId, type: 'message' });
-    invalidateDataCaches();
-    const accounts = await getAccountsWithCounts(true);
-    io.to('admin').emit('message:deleted', { messageId: msgId, accounts });
-    res.json({ ok: true, accounts });
+    const msg = await col.findOne({ _id: msgId, type: 'message' }, { projection: MESSAGE_SUMMARY_PROJECTION });
+    if (!msg) {
+      return res.status(404).json({ error: 'Message not found.' });
+    }
+
+    const account = await col.findOne({ _id: `account:${msg.accountId}`, type: 'account' });
+    if (!account) {
+      await col.deleteOne({ _id: msgId, type: 'message' });
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('message:deleted', { messageId: msgId, accounts, action: 'deleted_permanently' });
+      return res.json({ ok: true, action: 'deleted_permanently', alreadyMissing: true, accounts });
+    }
+
+    if (syncInFlight.has(account.id)) {
+      return res.status(429).json({ error: 'A sync is currently running for this account. Please wait a moment and try deleting again.' });
+    }
+
+    const folder = normalizeFolder(msg.folder);
+    syncInFlight.add(account.id);
+    try {
+      const imapResult = await deleteMessageOnImap(account, msg.uid, folder);
+      await col.deleteOne({ _id: msgId, type: 'message' });
+
+      // Clear Trash sync cooldown so opening Trash right after moving reflects the change immediately
+      if (imapResult.action === 'moved_to_trash') {
+        lastSyncAttemptAt.delete(`${account.id}:trash`);
+      }
+
+      if (folder === 'inbox' && Number(account.totalMessages || 0) > 0) {
+        await col.updateOne(
+          { _id: `account:${account.id}` },
+          { $set: { totalMessages: Math.max(0, Number(account.totalMessages) - 1), updatedAt: new Date().toISOString() } },
+        );
+      } else if (folder === 'trash' && Number(account.trashTotalMessages || 0) > 0) {
+        await col.updateOne(
+          { _id: `account:${account.id}` },
+          { $set: { trashTotalMessages: Math.max(0, Number(account.trashTotalMessages) - 1), updatedAt: new Date().toISOString() } },
+        );
+      } else if (folder === 'spam' && Number(account.spamTotalMessages || 0) > 0) {
+        await col.updateOne(
+          { _id: `account:${account.id}` },
+          { $set: { spamTotalMessages: Math.max(0, Number(account.spamTotalMessages) - 1), updatedAt: new Date().toISOString() } },
+        );
+      }
+
+      invalidateDataCaches();
+      const accounts = await getAccountsWithCounts(true);
+      io.to('admin').emit('message:deleted', {
+        messageId: msgId,
+        accountId: account.id,
+        action: imapResult.action,
+        accounts,
+      });
+
+      return res.json({
+        ok: true,
+        action: imapResult.action,
+        alreadyMissing: Boolean(imapResult.alreadyMissing),
+        accounts,
+      });
+    } catch (err) {
+      const error = formatImapError(err);
+      return res.status(502).json({ ok: false, error: `Failed to delete on Gmail: ${error}` });
+    } finally {
+      syncInFlight.delete(account.id);
+    }
   });
 
   // --- Search (Bounded summary projection + cooldown on live IMAP search) ---
@@ -1342,14 +1468,16 @@ async function startServer() {
     const q = String(req.query.q || '').trim().slice(0, 120);
     const accountId = String(req.query.accountId || '').trim();
     const live = req.query.live === '1';
+    const folder = normalizeFolder(req.query.folder);
 
     if (!q) {
-      return res.json({ messages: [], query: '', source: 'cache' });
+      return res.json({ messages: [], query: '', source: 'cache', folder });
     }
 
-    const filter = accountId && accountId !== 'all'
-      ? { type: 'message', accountId }
-      : { type: 'message' };
+    const { dbFilter: filter } = buildFolderDbFilter(
+      accountId && accountId !== 'all' ? accountId : null,
+      folder === 'inbox' ? 'all' : folder,
+    );
 
     let liveErrors = [];
 
@@ -1359,15 +1487,16 @@ async function startServer() {
         : await col.find({ type: 'account' });
 
       for (const acc of targetAccounts) {
-        const lastSearch = lastLiveSearchAt.get(acc.id) || 0;
+        const searchKey = `${acc.id}:${folder}`;
+        const lastSearch = lastLiveSearchAt.get(searchKey) || 0;
         if (Date.now() - lastSearch < LIVE_SEARCH_COOLDOWN_MS) {
           liveErrors.push({ email: acc.email, error: 'Live search cooldown active — showing cached matches.' });
           continue;
         }
-        lastLiveSearchAt.set(acc.id, Date.now());
+        lastLiveSearchAt.set(searchKey, Date.now());
         try {
-          const remote = await searchMessagesOnImap(acc, q, 15);
-          await upsertParsedMessages(acc, remote);
+          const remote = await searchMessagesOnImap(acc, q, 15, folder);
+          await upsertParsedMessages(acc, remote, folder);
         } catch (err) {
           liveErrors.push({ email: acc.email, error: formatImapError(err) });
         }
@@ -1390,6 +1519,7 @@ async function startServer() {
     const accountMap = await getAccountMap();
     res.json({
       query: q,
+      folder,
       source: live ? 'imap+cache' : 'cache',
       liveErrors,
       messages: matched.map((m) => sanitizeMessageSummary(m, accountMap)),
@@ -1404,10 +1534,11 @@ async function startServer() {
     }
 
     const accounts = await getAccountsWithCounts();
+    const inboxFilter = { type: 'message', folder: { $in: ['inbox', null] } };
     const [messageCount, unreadCount, starredCount] = await Promise.all([
-      col.countDocuments({ type: 'message' }),
-      col.countDocuments({ type: 'message', seen: false }),
-      col.countDocuments({ type: 'message', flagged: true }),
+      col.countDocuments(inboxFilter),
+      col.countDocuments({ ...inboxFilter, seen: false }),
+      col.countDocuments({ ...inboxFilter, flagged: true }),
     ]);
     const latestSync = accounts
       .map((a) => a.lastSyncedAt)

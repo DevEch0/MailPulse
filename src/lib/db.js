@@ -50,7 +50,7 @@ function matchesFilter(doc, filter) {
       if ('$gt' in condition && !(Number(val) > Number(condition.$gt))) return false;
       if ('$gte' in condition && !(Number(val) >= Number(condition.$gte))) return false;
       if ('$ne' in condition && val === condition.$ne) return false;
-      if ('$in' in condition && (!Array.isArray(condition.$in) || !condition.$in.includes(val))) return false;
+      if ('$in' in condition && (!Array.isArray(condition.$in) || !(condition.$in.includes(val) || (val === undefined && condition.$in.includes(null))))) return false;
     } else if (val !== condition) {
       return false;
     }
@@ -300,6 +300,8 @@ async function connectDatabase() {
     await Promise.all([
       col.createIndex({ type: 1, accountId: 1, uid: -1 }),
       col.createIndex({ type: 1, accountId: 1, timestamp: -1 }),
+      col.createIndex({ type: 1, accountId: 1, folder: 1, uid: -1 }),
+      col.createIndex({ type: 1, accountId: 1, folder: 1, timestamp: -1 }),
       col.createIndex({ type: 1, accountId: 1, seen: 1 }),
       col.createIndex({ type: 1, accountId: 1, flagged: 1 }),
       col.createIndex({ type: 1, email: 1 }),

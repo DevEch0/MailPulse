@@ -25,14 +25,16 @@ window.mailPulseApp = function mailPulseApp() {
     socket: null,
     socketConnected: false,
     isSyncing: false,
+    testingAccountId: null,
     syncProgress: { active: false, current: 0, total: 0, email: '' },
 
     // Navigation & layout
     activeView: 'all', // 'all' | 'account'
     activeAccountId: null,
-    filterMode: 'all', // 'all' | 'unread' | 'starred'
+    filterMode: 'all', // 'all' | 'unread' | 'starred' | 'spam' | 'trash'
     mobileDrawerOpen: false,
     mobileSearchOpen: false,
+    _folderSynced: {},
 
     // Data
     accounts: [],
@@ -65,6 +67,7 @@ window.mailPulseApp = function mailPulseApp() {
     // Reader pane
     readerOpen: false,
     loadingMessage: false,
+    deletingMessage: false,
     selectedMessage: null,
     readerMode: 'html',
 
@@ -103,6 +106,11 @@ window.mailPulseApp = function mailPulseApp() {
       email: '',
     },
 
+    confirmDeleteMessage: {
+      open: false,
+      message: null,
+    },
+
     toasts: [],
     _toastSeq: 0,
 
@@ -110,6 +118,18 @@ window.mailPulseApp = function mailPulseApp() {
     get currentAccount() {
       if (!this.activeAccountId) return null;
       return this.accounts.find((a) => a.id === this.activeAccountId) || null;
+    },
+
+    get activeFolder() {
+      if (this.filterMode === 'spam') return 'spam';
+      if (this.filterMode === 'trash') return 'trash';
+      return 'inbox';
+    },
+
+    get activeFolderLabel() {
+      if (this.filterMode === 'spam') return 'Spam';
+      if (this.filterMode === 'trash') return 'Trash';
+      return 'Inbox';
     },
 
     get activeHeaderTitle() {
@@ -137,7 +157,10 @@ window.mailPulseApp = function mailPulseApp() {
         const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
 
         if (e.key === 'Escape') {
-          if (this.confirmDelete.open) {
+          if (this.confirmDeleteMessage.open) {
+            this.confirmDeleteMessage.open = false;
+            this.confirmDeleteMessage.message = null;
+          } else if (this.confirmDelete.open) {
             this.confirmDelete.open = false;
           } else if (this.accountModalOpen) {
             this.closeAccountModal();
@@ -486,12 +509,20 @@ window.mailPulseApp = function mailPulseApp() {
 
     async loadAllMails() {
       this.loadingFeed = true;
+      const folder = this.activeFolder;
       try {
         const data = await this.apiFetch(`/api/mails/all?perAccount=3&filter=${encodeURIComponent(this.filterMode)}`);
         this.accounts = Array.isArray(data.accounts) ? data.accounts : [];
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = null;
         this.hasMoreHistory = false;
+
+        const syncKey = `all:${folder}`;
+        if ((folder === 'spam' || folder === 'trash') && this.accounts.length > 0 && !this._folderSynced[syncKey]) {
+          this._folderSynced[syncKey] = true;
+          this.loadingFeed = false;
+          await this.refreshAllAccounts(true);
+        }
       } catch (err) {
         this.feedError = err.message;
       } finally {
@@ -508,6 +539,7 @@ window.mailPulseApp = function mailPulseApp() {
       this.oldestUid = null;
       this.hasMoreHistory = true;
 
+      const folder = this.activeFolder;
       this.loadingFeed = true;
       try {
         const data = await this.apiFetch(
@@ -517,8 +549,11 @@ window.mailPulseApp = function mailPulseApp() {
         this.oldestUid = data.oldestUid;
         this.hasMoreHistory = Boolean(data.hasMore);
 
-        // If this account has never been synced yet, automatically pull latest 3 live
-        if (this.messages.length === 0 && this.filterMode === 'all' && data.account && !data.account.lastSyncedAt) {
+        const syncKey = `${accountId}:${folder}`;
+        const shouldAutoSyncInbox = this.messages.length === 0 && this.filterMode === 'all' && data.account && !data.account.lastSyncedAt;
+        const shouldAutoSyncFolder = (folder === 'spam' || folder === 'trash') && !this._folderSynced[syncKey];
+        if (shouldAutoSyncInbox || shouldAutoSyncFolder) {
+          this._folderSynced[syncKey] = true;
           this.loadingFeed = false;
           await this.refreshAccount(accountId, true);
         }
@@ -531,6 +566,10 @@ window.mailPulseApp = function mailPulseApp() {
 
     async setFilter(mode) {
       this.filterMode = mode;
+      this.closeReader();
+      if (this.searchActive) {
+        this.clearSearch();
+      }
       if (this.activeView === 'all') {
         await this.loadAllMails();
       } else if (this.activeAccountId) {
@@ -541,7 +580,7 @@ window.mailPulseApp = function mailPulseApp() {
     async refreshCurrentView() {
       if (this.isSyncing) return;
       if (this.activeView === 'all') {
-        await this.refreshAllAccounts();
+        await this.refreshAllAccounts(false);
       } else if (this.activeAccountId) {
         await this.refreshAccount(this.activeAccountId, false);
       }
@@ -549,23 +588,26 @@ window.mailPulseApp = function mailPulseApp() {
 
     async refreshAccount(accountId, silentEmpty = false) {
       if (!accountId) return;
+      const folder = this.activeFolder;
       this.isSyncing = true;
       this.feedError = '';
       try {
         const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(accountId)}/refresh`, {
           method: 'POST',
-          body: JSON.stringify({ limit: 3 }),
+          body: JSON.stringify({ limit: 3, folder }),
         });
+        this._folderSynced[`${accountId}:${folder}`] = true;
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = data.oldestUid;
         this.hasMoreHistory = Boolean(data.hasMore);
         if (data.cached && data.reason) {
-          this.pushToast(data.reason, 'info');
+          if (!silentEmpty) this.pushToast(data.reason, 'info');
         } else if (data.skipped) {
-          this.pushToast('Sync is already running for this account.', 'info');
+          if (!silentEmpty) this.pushToast('Sync is already running for this account.', 'info');
         } else if (!silentEmpty || data.newCount > 0) {
-          this.pushToast(data.newCount > 0 ? `Synced ${data.newCount} new email(s).` : 'Inbox is up to date.', 'success');
+          const folderText = folder === 'inbox' ? 'Inbox' : this.activeFolderLabel;
+          this.pushToast(data.newCount > 0 ? `Synced ${data.newCount} new email(s) from ${folderText}.` : `${folderText} is up to date.`, 'success');
         }
         this.loadStats();
       } catch (err) {
@@ -578,22 +620,28 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    async refreshAllAccounts() {
+    async refreshAllAccounts(silentEmpty = false) {
       if (this.accounts.length === 0) {
-        this.openAddAccountModal();
+        if (!silentEmpty) this.openAddAccountModal();
         return;
       }
+      const folder = this.activeFolder;
       this.isSyncing = true;
       this.feedError = '';
       try {
-        const data = await this.apiFetch('/api/mails/refresh-all', { method: 'POST' });
+        const data = await this.apiFetch('/api/mails/refresh-all', {
+          method: 'POST',
+          body: JSON.stringify({ folder }),
+        });
+        this._folderSynced[`all:${folder}`] = true;
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         if (Array.isArray(data.messages)) this.messages = data.messages;
         const failed = (data.results || []).filter((r) => !r.ok);
         if (failed.length > 0) {
           this.feedError = `${failed.length} account(s) could not sync: ${failed[0].error}`;
-        } else {
-          this.pushToast('Refreshed latest 3 emails across all accounts.', 'success');
+        } else if (!silentEmpty) {
+          const folderText = folder === 'inbox' ? 'all accounts' : `${this.activeFolderLabel} across all accounts`;
+          this.pushToast(`Refreshed latest 3 emails from ${folderText}.`, 'success');
         }
         this.loadStats();
       } catch (err) {
@@ -629,6 +677,7 @@ window.mailPulseApp = function mailPulseApp() {
           body: JSON.stringify({
             beforeUid: this.oldestUid,
             limit: 10,
+            folder: this.activeFolder,
           }),
         });
         const incoming = Array.isArray(data.messages) ? data.messages : [];
@@ -644,7 +693,7 @@ window.mailPulseApp = function mailPulseApp() {
             }
           });
         } else {
-          this.pushToast('No older emails left on the server.', 'info');
+          this.pushToast(`No older emails left in ${this.activeFolderLabel}.`, 'info');
         }
         this.hasMoreHistory = Boolean(data.hasMore);
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
@@ -677,7 +726,7 @@ window.mailPulseApp = function mailPulseApp() {
       try {
         const scope = this.activeView === 'account' && this.activeAccountId ? this.activeAccountId : 'all';
         const data = await this.apiFetch(
-          `/api/search?q=${encodeURIComponent(q)}&accountId=${encodeURIComponent(scope)}&live=${live ? '1' : '0'}`,
+          `/api/search?q=${encodeURIComponent(q)}&accountId=${encodeURIComponent(scope)}&folder=${encodeURIComponent(this.activeFolder)}&live=${live ? '1' : '0'}`,
         );
         this.searchResults = Array.isArray(data.messages) ? data.messages : [];
         if (live && data.liveErrors && data.liveErrors.length > 0) {
@@ -765,17 +814,50 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    async deleteMessage(msg) {
-      if (!msg) return;
+    deleteMessage(msg) {
+      if (!msg || this.deletingMessage) return;
+      this.confirmDeleteMessage = { open: true, message: msg };
+    },
+
+    cancelDeleteMessage() {
+      if (this.deletingMessage) return;
+      this.confirmDeleteMessage = { open: false, message: null };
+    },
+
+    async executeDeleteMessage() {
+      const msg = this.confirmDeleteMessage.message;
+      if (!msg || this.deletingMessage) return;
+      this.deletingMessage = true;
+      this.confirmDeleteMessage = { open: false, message: null };
       try {
-        await this.apiFetch(`/api/messages/${encodeURIComponent(msg._id)}`, { method: 'DELETE' });
+        const data = await this.apiFetch(`/api/messages/${encodeURIComponent(msg._id)}`, { method: 'DELETE' });
         this.messages = this.messages.filter((m) => m._id !== msg._id);
         this.searchResults = this.searchResults.filter((m) => m._id !== msg._id);
+        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         this.closeReader();
-        this.pushToast('Removed message from dashboard cache.', 'info');
+
+        if (data.action === 'moved_to_trash') {
+          delete this._folderSynced['all:trash'];
+          delete this._folderSynced[`${msg.accountId}:trash`];
+          this.pushToast(
+            data.alreadyMissing
+              ? 'Email was already removed on Gmail. Cleared from cache.'
+              : 'Moved email to Gmail Trash.',
+            'success',
+          );
+        } else {
+          this.pushToast(
+            data.alreadyMissing
+              ? 'Email was already deleted on Gmail. Cleared from cache.'
+              : 'Permanently deleted email from Gmail.',
+            'success',
+          );
+        }
         this.loadStats();
       } catch (err) {
         this.pushToast(err.message, 'error');
+      } finally {
+        this.deletingMessage = false;
       }
     },
 
@@ -897,7 +979,9 @@ window.mailPulseApp = function mailPulseApp() {
     },
 
     async testConnection(accountId) {
+      if (!accountId || this.testingAccountId) return;
       this.feedError = '';
+      this.testingAccountId = accountId;
       try {
         const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(accountId)}/test`, { method: 'POST' });
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
@@ -905,6 +989,8 @@ window.mailPulseApp = function mailPulseApp() {
       } catch (err) {
         this.feedError = err.message;
         if (err.data && Array.isArray(err.data.accounts)) this.accounts = err.data.accounts;
+      } finally {
+        this.testingAccountId = null;
       }
     },
 

@@ -194,3 +194,54 @@ test('parseCorsOrigins enforces strict HTTP(S) allowlist and rejects wildcards',
   assert.equal(mailUtils.isAllowedCorsOrigin('https://app.example.com.evil.com', allowed), false);
   assert.equal(mailUtils.isAllowedCorsOrigin('not-a-url', allowed), false);
 });
+
+test('folder helpers normalize folders, preserve legacy inbox IDs, and resolve special-use IMAP paths', () => {
+  assert.equal(mailUtils.normalizeFolder(undefined), 'inbox');
+  assert.equal(mailUtils.normalizeFolder('junk'), 'spam');
+  assert.equal(mailUtils.normalizeFolder('deleted'), 'trash');
+  assert.equal(mailUtils.buildMessageId('acc_1', 'inbox', 42), 'message:acc_1:42');
+  assert.equal(mailUtils.buildMessageId('acc_1', 'spam', 42), 'message:acc_1:spam:42');
+  assert.equal(mailUtils.buildMessageId('acc_1', 'trash', 42), 'message:acc_1:trash:42');
+
+  assert.deepEqual(mailUtils.resolveFolderFilter('spam'), { folder: 'spam' });
+  assert.deepEqual(mailUtils.resolveFolderFilter('trash'), { folder: 'trash' });
+  assert.deepEqual(mailUtils.resolveFolderFilter('unread'), { folder: 'inbox', seen: false });
+  assert.deepEqual(mailUtils.resolveFolderFilter('starred'), { folder: 'inbox', flagged: true });
+
+  const mailboxes = [
+    { path: 'INBOX', name: 'INBOX', flags: new Set() },
+    { path: '[Gmail]', name: '[Gmail]', flags: new Set(['\\Noselect']) },
+    { path: '[Gmail]/Spam', name: 'Spam', specialUse: '\\Junk', flags: new Set() },
+    { path: '[Gmail]/Trash', name: 'Trash', specialUse: '\\Trash', flags: new Set() },
+  ];
+  assert.equal(mailUtils.findSpecialFolderPath(mailboxes, 'inbox'), 'INBOX');
+  assert.equal(mailUtils.findSpecialFolderPath(mailboxes, 'spam'), '[Gmail]/Spam');
+  assert.equal(mailUtils.findSpecialFolderPath(mailboxes, 'trash'), '[Gmail]/Trash');
+
+  const fallbackBoxes = [
+    { path: 'INBOX', name: 'INBOX', flags: new Set() },
+    { path: 'Junk', name: 'Junk', flags: new Set() },
+    { path: '[Gmail]/Bin', name: 'Bin', flags: new Set() },
+  ];
+  assert.equal(mailUtils.findSpecialFolderPath(fallbackBoxes, 'spam'), 'Junk');
+  assert.equal(mailUtils.findSpecialFolderPath(fallbackBoxes, 'trash'), '[Gmail]/Bin');
+});
+
+test('memory DB $in with null matches legacy inbox messages missing folder field without mixing spam or trash', async () => {
+  const db = dbLib.createMemoryDatabase();
+  const col = db.collection;
+
+  await col.insertOne({ _id: 'message:acc_1:1', type: 'message', accountId: 'acc_1', uid: 1, subject: 'Legacy Inbox' });
+  await col.insertOne({ _id: 'message:acc_1:2', type: 'message', accountId: 'acc_1', folder: 'inbox', uid: 2, subject: 'New Inbox' });
+  await col.insertOne({ _id: 'message:acc_1:spam:1', type: 'message', accountId: 'acc_1', folder: 'spam', uid: 1, subject: 'Spam Mail' });
+  await col.insertOne({ _id: 'message:acc_1:trash:1', type: 'message', accountId: 'acc_1', folder: 'trash', uid: 1, subject: 'Deleted Mail' });
+
+  const inboxRows = await col.find({ type: 'message', accountId: 'acc_1', folder: { $in: ['inbox', null] } });
+  assert.deepEqual(inboxRows.map((r) => r.subject).sort(), ['Legacy Inbox', 'New Inbox']);
+
+  const spamRows = await col.find({ type: 'message', accountId: 'acc_1', folder: 'spam' });
+  assert.deepEqual(spamRows.map((r) => r.subject), ['Spam Mail']);
+
+  const trashRows = await col.find({ type: 'message', accountId: 'acc_1', folder: 'trash' });
+  assert.deepEqual(trashRows.map((r) => r.subject), ['Deleted Mail']);
+});

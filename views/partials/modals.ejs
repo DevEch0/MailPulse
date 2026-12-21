@@ -315,3 +315,43 @@
     </div>
   </div>
 </div>
+
+<!-- Confirm Delete Email on Gmail Dialog -->
+<div
+  x-show="confirmDeleteMessage.open"
+  x-cloak
+  x-transition.opacity.duration.150ms
+  class="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+  role="alertdialog"
+  aria-modal="true"
+  aria-label="Confirm email deletion"
+>
+  <div class="fixed inset-0" @click="cancelDeleteMessage()"></div>
+  <div class="glass-panel relative z-10 w-full max-w-sm rounded-2xl p-6">
+    <h3
+      class="font-display text-lg font-semibold text-slate-50"
+      x-text="confirmDeleteMessage.message?.folder === 'trash' ? 'Delete forever?' : 'Move to Gmail Trash?'"
+    ></h3>
+    <p class="mt-2 text-sm leading-relaxed text-slate-400">
+      <template x-if="confirmDeleteMessage.message?.folder === 'trash'">
+        <span>
+          This permanently deletes <span class="font-medium text-slate-200 break-words" x-text="confirmDeleteMessage.message?.subject"></span> from your actual Gmail account. This cannot be undone.
+        </span>
+      </template>
+      <template x-if="confirmDeleteMessage.message?.folder !== 'trash'">
+        <span>
+          This moves <span class="font-medium text-slate-200 break-words" x-text="confirmDeleteMessage.message?.subject"></span> to your actual Gmail Trash folder and removes it from this view.
+        </span>
+      </template>
+    </p>
+    <div class="mt-5 flex items-center justify-end gap-2.5">
+      <button type="button" @click="cancelDeleteMessage()" class="btn-glass min-h-[42px] rounded-xl px-4 py-2 text-sm font-medium">Cancel</button>
+      <button
+        type="button"
+        @click="executeDeleteMessage()"
+        class="min-h-[42px] rounded-xl bg-rose-500 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-400 transition-colors"
+        x-text="confirmDeleteMessage.message?.folder === 'trash' ? 'Delete Forever' : 'Move to Trash'"
+      ></button>
+    </div>
+  </div>
+</div>

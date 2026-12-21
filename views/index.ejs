@@ -455,7 +455,7 @@
         <main class="flex min-w-0 flex-1 flex-col pb-[68px] md:pb-[68px] lg:pb-0">
           <!-- Toolbar: Segmented Filters + Real Stats -->
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/14 px-4 py-3 sm:px-6">
-            <div class="inline-flex items-center gap-1 rounded-xl bg-white/[0.07] p-1 border border-white/14" role="tablist" aria-label="Filter emails">
+            <div class="inline-flex flex-wrap items-center gap-1 rounded-xl bg-white/[0.07] p-1 border border-white/14" role="tablist" aria-label="Filter emails">
               <button
                 type="button"
                 role="tab"
@@ -480,6 +480,23 @@
                 class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
                 :class="filterMode === 'starred' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
               >Starred</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="(filterMode === 'spam').toString()"
+                @click="setFilter('spam')"
+                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                :class="filterMode === 'spam' ? 'bg-amber-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
+              >Spam</button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="(filterMode === 'trash').toString()"
+                @click="setFilter('trash')"
+                title="Deleted mails (Gmail Trash)"
+                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                :class="filterMode === 'trash' ? 'bg-rose-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
+              >Trash</button>
             </div>
 
             <div class="flex items-center gap-3 text-xs text-slate-300 tabular-nums">
@@ -508,8 +525,23 @@
               <button
                 type="button"
                 @click="testConnection(currentAccount.id)"
-                class="btn-glass min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap"
-              >Test IMAP</button>
+                :disabled="Boolean(testingAccountId)"
+                :aria-busy="(testingAccountId === currentAccount?.id).toString()"
+                class="btn-glass inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <svg
+                  x-show="testingAccountId === currentAccount?.id"
+                  x-cloak
+                  class="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+                </svg>
+                <span x-text="testingAccountId === currentAccount?.id ? 'Testing…' : 'Test IMAP'">Test IMAP</span>
+              </button>
               <button
                 type="button"
                 @click="openEditAccountModal(currentAccount)"
@@ -650,8 +682,14 @@
               x-show="!loadingFeed && accounts.length > 0 && displayedMessages.length === 0"
               class="glass-panel mx-auto mt-6 max-w-md rounded-2xl p-6 text-center"
             >
-              <h3 class="font-display text-base font-semibold text-white" x-text="searchActive ? 'No matching emails found' : 'No emails synced here yet'"></h3>
-              <p class="mt-2 text-sm text-slate-400" x-text="searchActive ? 'Try a different keyword or click Search IMAP Live above.' : (activeView === 'all' ? 'Click Refresh All to fetch the latest 3 emails from every saved account.' : 'Click Refresh to pull the latest 3 emails from Gmail IMAP.')"></p>
+              <h3
+                class="font-display text-base font-semibold text-white"
+                x-text="searchActive ? 'No matching emails found' : (filterMode === 'spam' ? 'No spam emails found' : (filterMode === 'trash' ? 'Trash is empty' : 'No emails synced here yet'))"
+              ></h3>
+              <p
+                class="mt-2 text-sm text-slate-400"
+                x-text="searchActive ? 'Try a different keyword or click Search IMAP Live above.' : (activeView === 'all' ? 'Click Refresh All to fetch the latest 3 emails from ' + (activeFolder === 'inbox' ? 'every saved account.' : activeFolderLabel + ' across all accounts.') : 'Click Refresh to pull the latest 3 emails from Gmail ' + activeFolderLabel + '.')"
+              ></p>
               <button
                 x-show="!searchActive"
                 type="button"
@@ -802,10 +840,16 @@
               <button
                 type="button"
                 @click="deleteMessage(selectedMessage)"
-                aria-label="Delete cached message"
-                class="btn-glass flex h-10 w-10 items-center justify-center rounded-xl text-rose-300 hover:border-rose-400/30 hover:bg-rose-500/15"
+                :disabled="deletingMessage"
+                :aria-label="selectedMessage?.folder === 'trash' ? 'Delete permanently from Gmail' : 'Move email to Gmail Trash'"
+                :title="selectedMessage?.folder === 'trash' ? 'Delete permanently from Gmail' : 'Move email to Gmail Trash'"
+                class="btn-glass flex h-10 w-10 items-center justify-center rounded-xl text-rose-300 hover:border-rose-400/30 hover:bg-rose-500/15 disabled:opacity-50"
               >
-                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                <svg x-show="!deletingMessage" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                <svg x-show="deletingMessage" x-cloak class="h-4 w-4 animate-spin text-rose-300" fill="none" viewBox="0 0 24 24">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+                </svg>
               </button>
             </div>
           </div>
