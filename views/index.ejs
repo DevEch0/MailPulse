@@ -510,43 +510,72 @@
             </div>
           </div>
 
-          <!-- Account Banner (Error or Quick Edit/Test controls when viewing single account) -->
+          <!-- Account Banner (collapsible Test IMAP / Edit Password dropdown) -->
           <div
             x-show="activeView === 'account' && currentAccount"
-            class="flex flex-wrap items-center justify-between gap-3 border-b border-white/14 bg-white/[0.05] px-4 py-2.5 text-xs sm:px-6"
+            class="border-b border-white/14 bg-white/[0.05] px-4 py-2.5 text-xs sm:px-6"
           >
-            <div class="flex min-w-0 items-center gap-2 text-slate-300">
-              <span class="h-2 w-2 shrink-0 rounded-full" :style="`background-color: ${currentAccount?.color || '#22d3ee'}`"></span>
-              <span class="truncate font-mono text-slate-200" x-text="currentAccount?.email"></span>
-              <span aria-hidden="true" class="text-slate-400">·</span>
-              <span class="whitespace-nowrap text-slate-300" x-text="currentAccount?.lastSyncedAt ? 'Synced ' + formatRelativeTime(currentAccount.lastSyncedAt) : 'Not synced yet'"></span>
-            </div>
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                @click="testConnection(currentAccount.id)"
-                :disabled="Boolean(testingAccountId)"
-                :aria-busy="(testingAccountId === currentAccount?.id).toString()"
-                class="btn-glass inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                <svg
-                  x-show="testingAccountId === currentAccount?.id"
-                  x-cloak
-                  class="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  aria-hidden="true"
+            <div class="flex flex-wrap items-center justify-between gap-2.5">
+              <div class="flex w-full min-w-0 items-center gap-2 text-slate-300 sm:w-auto sm:flex-1">
+                <span class="h-2 w-2 shrink-0 rounded-full" :style="`background-color: ${currentAccount?.color || '#22d3ee'}`"></span>
+                <span class="truncate font-mono text-slate-200" x-text="currentAccount?.email"></span>
+                <span aria-hidden="true" class="text-slate-400">·</span>
+                <span class="whitespace-nowrap text-slate-300" x-text="currentAccount?.lastSyncedAt ? 'Synced ' + formatRelativeTime(currentAccount.lastSyncedAt) : 'Not synced yet'"></span>
+                <button
+                  type="button"
+                  @click="toggleAccountActions()"
+                  :aria-expanded="accountActionsOpen.toString()"
+                  aria-controls="account-actions-panel"
+                  aria-label="Toggle account actions"
+                  :title="accountActionsOpen ? 'Hide account actions' : 'Show Test IMAP & Edit Password'"
+                  class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-white/[0.06] text-slate-300 transition-colors hover:border-white/25 hover:bg-white/[0.12] hover:text-white"
                 >
-                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
-                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
-                </svg>
-                <span x-text="testingAccountId === currentAccount?.id ? 'Testing…' : 'Test IMAP'">Test IMAP</span>
-              </button>
-              <button
-                type="button"
-                @click="openEditAccountModal(currentAccount)"
-                class="btn-glass min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium text-cyan-200 whitespace-nowrap"
-              >Edit Password</button>
+                  <svg
+                    class="h-3.5 w-3.5 transition-transform duration-150"
+                    :class="accountActionsOpen ? 'rotate-180' : ''"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
+                  </svg>
+                </button>
+              </div>
+              <div
+                id="account-actions-panel"
+                x-show="accountActionsOpen"
+                x-cloak
+                x-transition.opacity.duration.150ms
+                class="flex items-center gap-2"
+              >
+                <button
+                  type="button"
+                  @click="testConnection(currentAccount.id)"
+                  :disabled="Boolean(testingAccountId)"
+                  :aria-busy="(testingAccountId === currentAccount?.id).toString()"
+                  class="btn-glass inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <svg
+                    x-show="testingAccountId === currentAccount?.id"
+                    x-cloak
+                    class="h-3.5 w-3.5 shrink-0 animate-spin text-cyan-300"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
+                  </svg>
+                  <span x-text="testingAccountId === currentAccount?.id ? 'Testing…' : 'Test IMAP'">Test IMAP</span>
+                </button>
+                <button
+                  type="button"
+                  @click="openEditAccountModal(currentAccount)"
+                  class="btn-glass min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium text-cyan-200 whitespace-nowrap"
+                >Edit Password</button>
+              </div>
             </div>
           </div>
 

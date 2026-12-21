@@ -35,6 +35,8 @@ window.mailPulseApp = function mailPulseApp() {
     mobileDrawerOpen: false,
     mobileSearchOpen: false,
     _folderSynced: {},
+    accountActionsOverride: {},
+    accountFetchFailed: {},
 
     // Data
     accounts: [],
@@ -443,6 +445,12 @@ window.mailPulseApp = function mailPulseApp() {
         this.isSyncing = false;
         this.syncProgress.active = false;
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (data.accountId) {
+          this.setAccountFetchFailed(data.accountId, false);
+          if (!data.folder || data.folder === 'inbox') {
+            this.clearAccountActionsOverride(data.accountId);
+          }
+        }
         this.loadStats();
         if (data.scope === 'history' && data.loadedCount > 0) {
           this.pushToast(`Loaded ${data.loadedCount} older email(s) from ${data.email}`, 'success');
@@ -454,6 +462,10 @@ window.mailPulseApp = function mailPulseApp() {
         this.isSyncing = false;
         this.syncProgress.active = false;
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (data.accountId) {
+          this.setAccountFetchFailed(data.accountId, true);
+          this.clearAccountActionsOverride(data.accountId);
+        }
         if (this.activeView === 'account' && this.activeAccountId === data.accountId) {
           this.feedError = data.error || 'Sync failed.';
         }
@@ -559,6 +571,8 @@ window.mailPulseApp = function mailPulseApp() {
         }
       } catch (err) {
         this.feedError = err.message;
+        this.setAccountFetchFailed(accountId, true);
+        this.clearAccountActionsOverride(accountId);
       } finally {
         this.loadingFeed = false;
       }
@@ -601,6 +615,10 @@ window.mailPulseApp = function mailPulseApp() {
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = data.oldestUid;
         this.hasMoreHistory = Boolean(data.hasMore);
+        this.setAccountFetchFailed(accountId, false);
+        if (folder === 'inbox' && !data.skipped) {
+          this.clearAccountActionsOverride(accountId);
+        }
         if (data.cached && data.reason) {
           if (!silentEmpty) this.pushToast(data.reason, 'info');
         } else if (data.skipped) {
@@ -612,6 +630,8 @@ window.mailPulseApp = function mailPulseApp() {
         this.loadStats();
       } catch (err) {
         this.feedError = err.message;
+        this.setAccountFetchFailed(accountId, true);
+        this.clearAccountActionsOverride(accountId);
         if (err.data && Array.isArray(err.data.accounts)) {
           this.accounts = err.data.accounts;
         }
@@ -978,6 +998,56 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
+    setAccountFetchFailed(accountId, failed) {
+      if (!accountId) return;
+      const next = { ...this.accountFetchFailed };
+      if (failed) {
+        next[accountId] = true;
+      } else {
+        delete next[accountId];
+      }
+      this.accountFetchFailed = next;
+    },
+
+    clearAccountActionsOverride(accountId) {
+      if (!accountId) return;
+      if (this.accountActionsOverride[accountId] === undefined) return;
+      const next = { ...this.accountActionsOverride };
+      delete next[accountId];
+      this.accountActionsOverride = next;
+    },
+
+    isAccountSyncStale(account) {
+      if (!account || !account.lastSyncedAt) return true;
+      const syncedAtMs = new Date(account.lastSyncedAt).getTime();
+      if (!Number.isFinite(syncedAtMs)) return true;
+      return Date.now() - syncedAtMs > 12 * 60 * 60 * 1000;
+    },
+
+    shouldAutoOpenAccountActions(account) {
+      if (!account) return false;
+      if (account.status === 'error' || Boolean(account.lastError)) return true;
+      if (this.accountFetchFailed[account.id]) return true;
+      return this.isAccountSyncStale(account);
+    },
+
+    get accountActionsOpen() {
+      const account = this.currentAccount;
+      if (!account) return false;
+      const override = this.accountActionsOverride[account.id];
+      if (typeof override === 'boolean') return override;
+      return this.shouldAutoOpenAccountActions(account);
+    },
+
+    toggleAccountActions() {
+      const account = this.currentAccount;
+      if (!account) return;
+      this.accountActionsOverride = {
+        ...this.accountActionsOverride,
+        [account.id]: !this.accountActionsOpen,
+      };
+    },
+
     async testConnection(accountId) {
       if (!accountId || this.testingAccountId) return;
       this.feedError = '';
@@ -985,9 +1055,12 @@ window.mailPulseApp = function mailPulseApp() {
       try {
         const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(accountId)}/test`, { method: 'POST' });
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        this.setAccountFetchFailed(accountId, false);
         this.pushToast(`IMAP connected (${data.totalMessages} messages in INBOX).`, 'success');
       } catch (err) {
         this.feedError = err.message;
+        this.setAccountFetchFailed(accountId, true);
+        this.clearAccountActionsOverride(accountId);
         if (err.data && Array.isArray(err.data.accounts)) this.accounts = err.data.accounts;
       } finally {
         this.testingAccountId = null;
