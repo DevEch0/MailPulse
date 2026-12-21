@@ -34,9 +34,62 @@ window.mailPulseApp = function mailPulseApp() {
     filterMode: 'all', // 'all' | 'unread' | 'starred' | 'spam' | 'trash'
     mobileDrawerOpen: false,
     mobileSearchOpen: false,
+    filterDropdownOpen: false,
     _folderSynced: {},
     accountActionsOverride: {},
     accountFetchFailed: {},
+    filterOptions: [
+      {
+        id: 'all',
+        label: 'All',
+        hint: 'Inbox',
+        activeClass: 'bg-cyan-400 text-slate-950 font-semibold',
+        inactiveIconClass: 'text-cyan-300',
+        triggerClass: 'border-cyan-400/35 bg-cyan-400/12 text-cyan-100',
+        menuActiveClass: 'bg-cyan-400/15 text-cyan-100',
+        menuIconClass: 'text-cyan-300',
+      },
+      {
+        id: 'unread',
+        label: 'Unread',
+        hint: '',
+        activeClass: 'bg-violet-400 text-slate-950 font-semibold',
+        inactiveIconClass: 'text-violet-300',
+        triggerClass: 'border-violet-400/35 bg-violet-400/12 text-violet-100',
+        menuActiveClass: 'bg-violet-400/15 text-violet-100',
+        menuIconClass: 'text-violet-300',
+      },
+      {
+        id: 'starred',
+        label: 'Starred',
+        hint: '',
+        activeClass: 'bg-amber-400 text-slate-950 font-semibold',
+        inactiveIconClass: 'text-amber-300',
+        triggerClass: 'border-amber-400/35 bg-amber-400/12 text-amber-100',
+        menuActiveClass: 'bg-amber-400/15 text-amber-100',
+        menuIconClass: 'text-amber-300',
+      },
+      {
+        id: 'spam',
+        label: 'Spam',
+        hint: '',
+        activeClass: 'bg-orange-400 text-slate-950 font-semibold',
+        inactiveIconClass: 'text-orange-300',
+        triggerClass: 'border-orange-400/35 bg-orange-400/12 text-orange-100',
+        menuActiveClass: 'bg-orange-400/15 text-orange-100',
+        menuIconClass: 'text-orange-300',
+      },
+      {
+        id: 'trash',
+        label: 'Trash',
+        hint: 'Deleted',
+        activeClass: 'bg-rose-400 text-slate-950 font-semibold',
+        inactiveIconClass: 'text-rose-300',
+        triggerClass: 'border-rose-400/35 bg-rose-400/12 text-rose-100',
+        menuActiveClass: 'bg-rose-400/15 text-rose-100',
+        menuIconClass: 'text-rose-300',
+      },
+    ],
 
     // Data
     accounts: [],
@@ -134,6 +187,10 @@ window.mailPulseApp = function mailPulseApp() {
       return 'Inbox';
     },
 
+    get currentFilterMeta() {
+      return this.filterOptions.find((opt) => opt.id === this.filterMode) || this.filterOptions[0];
+    },
+
     get activeHeaderTitle() {
       if (this.activeView === 'account' && this.currentAccount) {
         return this.currentAccount.label || this.currentAccount.email;
@@ -172,6 +229,8 @@ window.mailPulseApp = function mailPulseApp() {
             this.closeReader();
           } else if (this.mobileDrawerOpen) {
             this.mobileDrawerOpen = false;
+          } else if (this.filterDropdownOpen) {
+            this.filterDropdownOpen = false;
           }
           return;
         }
@@ -580,6 +639,7 @@ window.mailPulseApp = function mailPulseApp() {
 
     async setFilter(mode) {
       this.filterMode = mode;
+      this.filterDropdownOpen = false;
       this.closeReader();
       if (this.searchActive) {
         this.clearSearch();

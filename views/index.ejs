@@ -453,50 +453,84 @@
       <div class="flex min-h-0 flex-1 overflow-hidden">
         <!-- Center Mail Feed Column -->
         <main class="flex min-w-0 flex-1 flex-col pb-[68px] md:pb-[68px] lg:pb-0">
-          <!-- Toolbar: Segmented Filters + Real Stats -->
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-white/14 px-4 py-3 sm:px-6">
-            <div class="inline-flex flex-wrap items-center gap-1 rounded-xl bg-white/[0.07] p-1 border border-white/14" role="tablist" aria-label="Filter emails">
+          <!-- Toolbar: Mobile Filter Dropdown + Desktop Colored Icon Tabs + Real Stats -->
+          <div class="relative z-30 flex flex-wrap items-center justify-between gap-3 border-b border-white/14 px-4 py-3 sm:px-6">
+            <!-- Mobile Dropdown (< sm) -->
+            <div class="relative sm:hidden" @click.outside="filterDropdownOpen = false">
               <button
                 type="button"
-                role="tab"
-                :aria-selected="(filterMode === 'all').toString()"
-                @click="setFilter('all')"
-                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
-                :class="filterMode === 'all' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
-              >All</button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="(filterMode === 'unread').toString()"
-                @click="setFilter('unread')"
-                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
-                :class="filterMode === 'unread' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
-              >Unread</button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="(filterMode === 'starred').toString()"
-                @click="setFilter('starred')"
-                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
-                :class="filterMode === 'starred' ? 'bg-cyan-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
-              >Starred</button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="(filterMode === 'spam').toString()"
-                @click="setFilter('spam')"
-                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
-                :class="filterMode === 'spam' ? 'bg-amber-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
-              >Spam</button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="(filterMode === 'trash').toString()"
-                @click="setFilter('trash')"
-                title="Deleted mails (Gmail Trash)"
-                class="min-h-[34px] rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
-                :class="filterMode === 'trash' ? 'bg-rose-400 text-slate-950 font-semibold' : 'text-slate-300 hover:text-white'"
-              >Trash</button>
+                @click="filterDropdownOpen = !filterDropdownOpen"
+                :aria-expanded="filterDropdownOpen.toString()"
+                aria-haspopup="listbox"
+                aria-label="Filter emails"
+                class="inline-flex min-h-[38px] min-w-[144px] items-center justify-between gap-2.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white/30"
+                :class="currentFilterMeta.triggerClass"
+              >
+                <span class="inline-flex items-center gap-2">
+                  <svg x-show="currentFilterMeta.id === 'all'" class="h-4 w-4 shrink-0" :class="currentFilterMeta.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z"/></svg>
+                  <svg x-show="currentFilterMeta.id === 'unread'" x-cloak class="h-4 w-4 shrink-0" :class="currentFilterMeta.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75"/></svg>
+                  <svg x-show="currentFilterMeta.id === 'starred'" x-cloak class="h-4 w-4 shrink-0" :class="currentFilterMeta.menuIconClass" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg>
+                  <svg x-show="currentFilterMeta.id === 'spam'" x-cloak class="h-4 w-4 shrink-0" :class="currentFilterMeta.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0-10.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.75c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.57-.598-3.75h-.152c-3.196 0-6.1-1.25-8.25-3.286Zm0 13.036h.008v.008H12v-.008Z"/></svg>
+                  <svg x-show="currentFilterMeta.id === 'trash'" x-cloak class="h-4 w-4 shrink-0" :class="currentFilterMeta.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                  <span x-text="currentFilterMeta.label">All</span>
+                </span>
+                <svg class="h-3.5 w-3.5 shrink-0 transition-transform duration-150" :class="filterDropdownOpen ? 'rotate-180' : ''" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
+                </svg>
+              </button>
+
+              <div
+                x-show="filterDropdownOpen"
+                x-cloak
+                x-transition.opacity.duration.150ms
+                role="listbox"
+                aria-label="Mail folders and filters"
+                class="absolute left-0 top-full z-30 mt-2 w-56 overflow-hidden rounded-xl border border-white/15 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur-xl"
+              >
+                <template x-for="opt in filterOptions" :key="opt.id">
+                  <button
+                    type="button"
+                    role="option"
+                    :aria-selected="(filterMode === opt.id).toString()"
+                    @click="setFilter(opt.id)"
+                    class="flex min-h-[42px] w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors"
+                    :class="filterMode === opt.id ? opt.menuActiveClass : 'text-slate-200 hover:bg-white/[0.08] hover:text-white'"
+                  >
+                    <span class="inline-flex items-center gap-2.5">
+                      <svg x-show="opt.id === 'all'" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z"/></svg>
+                      <svg x-show="opt.id === 'unread'" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75"/></svg>
+                      <svg x-show="opt.id === 'starred'" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" :fill="filterMode === 'starred' ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg>
+                      <svg x-show="opt.id === 'spam'" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0-10.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.75c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.57-.598-3.75h-.152c-3.196 0-6.1-1.25-8.25-3.286Zm0 13.036h.008v.008H12v-.008Z"/></svg>
+                      <svg x-show="opt.id === 'trash'" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                      <span class="font-medium" x-text="opt.label"></span>
+                      <span x-show="opt.hint" class="text-[11px] font-normal text-slate-400" x-text="opt.hint"></span>
+                    </span>
+                    <svg x-show="filterMode === opt.id" class="h-4 w-4 shrink-0" :class="opt.menuIconClass" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5"/></svg>
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- Desktop / Tablet Segmented Tabs (>= sm) -->
+            <div class="hidden sm:inline-flex flex-wrap items-center gap-1 rounded-xl bg-white/[0.07] p-1 border border-white/14" role="tablist" aria-label="Filter emails">
+              <template x-for="opt in filterOptions" :key="opt.id">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="(filterMode === opt.id).toString()"
+                  @click="setFilter(opt.id)"
+                  :title="opt.hint ? opt.label + ' (' + opt.hint + ')' : opt.label"
+                  class="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap"
+                  :class="filterMode === opt.id ? opt.activeClass : 'text-slate-300 hover:bg-white/[0.06] hover:text-white'"
+                >
+                  <svg x-show="opt.id === 'all'" class="h-3.5 w-3.5 shrink-0" :class="filterMode === opt.id ? 'text-slate-950' : opt.inactiveIconClass" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 13.5h3.86a2.25 2.25 0 0 1 2.012 1.244l.256.512a2.25 2.25 0 0 0 2.013 1.244h3.218a2.25 2.25 0 0 0 2.013-1.244l.256-.512a2.25 2.25 0 0 1 2.013-1.244h3.859m-19.5.338V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18v-4.162c0-.224-.034-.447-.1-.661L19.24 5.338a2.25 2.25 0 0 0-2.15-1.588H6.911a2.25 2.25 0 0 0-2.15 1.588L2.35 13.177a2.25 2.25 0 0 0-.1.661Z"/></svg>
+                  <svg x-show="opt.id === 'unread'" class="h-3.5 w-3.5 shrink-0" :class="filterMode === opt.id ? 'text-slate-950' : opt.inactiveIconClass" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M21.75 6.75v10.5a2.25 2.25 0 0 1-2.25 2.25h-15a2.25 2.25 0 0 1-2.25-2.25V6.75m19.5 0A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25m19.5 0v.243a2.25 2.25 0 0 1-1.07 1.916l-7.5 4.615a2.25 2.25 0 0 1-2.36 0L3.32 8.91a2.25 2.25 0 0 1-1.07-1.916V6.75"/></svg>
+                  <svg x-show="opt.id === 'starred'" class="h-3.5 w-3.5 shrink-0" :class="filterMode === opt.id ? 'text-slate-950' : opt.inactiveIconClass" :fill="filterMode === opt.id ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M11.48 3.499a.562.562 0 0 1 1.04 0l2.125 5.111a.563.563 0 0 0 .475.345l5.518.442c.499.04.701.663.321.988l-4.204 3.602a.563.563 0 0 0-.182.557l1.285 5.385a.562.562 0 0 1-.84.61l-4.725-2.885a.562.562 0 0 0-.586 0L6.982 20.54a.562.562 0 0 1-.84-.61l1.285-5.386a.562.562 0 0 0-.182-.557l-4.204-3.602a.562.562 0 0 1 .321-.988l5.518-.442a.563.563 0 0 0 .475-.345L11.48 3.5Z"/></svg>
+                  <svg x-show="opt.id === 'spam'" class="h-3.5 w-3.5 shrink-0" :class="filterMode === opt.id ? 'text-slate-950' : opt.inactiveIconClass" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m0-10.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.75c0 5.592 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.57-.598-3.75h-.152c-3.196 0-6.1-1.25-8.25-3.286Zm0 13.036h.008v.008H12v-.008Z"/></svg>
+                  <svg x-show="opt.id === 'trash'" class="h-3.5 w-3.5 shrink-0" :class="filterMode === opt.id ? 'text-slate-950' : opt.inactiveIconClass" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0"/></svg>
+                  <span x-text="opt.label"></span>
+                </button>
+              </template>
             </div>
 
             <div class="flex items-center gap-3 text-xs text-slate-300 tabular-nums">
