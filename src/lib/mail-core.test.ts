@@ -378,3 +378,15 @@ test('isSyncedRecently skips accounts synced within 5 minutes and allows older o
   assert.equal(sanitized.lastSpamSyncedAt, '2026-12-21T11:58:00.000Z');
   assert.equal(sanitized.lastTrashSyncedAt, null);
 });
+
+test('hasEmailImages detects image tags with src and ACCOUNT_COLORS has 16 valid hex colors', () => {
+  assert.equal(mailUtils.ACCOUNT_COLORS.length, 16);
+  for (const hex of mailUtils.ACCOUNT_COLORS) {
+    assert.match(hex, /^#[0-9a-fA-F]{6}$/);
+  }
+  assert.equal(mailUtils.hasEmailImages(''), false);
+  assert.equal(mailUtils.hasEmailImages('<p>No images here</p>'), false);
+  assert.equal(mailUtils.hasEmailImages('<p><img alt="blank"></p>'), false);
+  assert.equal(mailUtils.hasEmailImages('<p><img src="https://example.com/pic.png" alt="Logo"></p>'), true);
+  assert.equal(mailUtils.hasEmailImages("<IMG SRC='http://example.com/a.jpg'>"), true);
+});

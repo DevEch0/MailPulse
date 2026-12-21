@@ -4,13 +4,21 @@ const sanitizeHtml = require('sanitize-html');
 
 const ACCOUNT_COLORS = [
   '#22d3ee', // cyan
-  '#a78bfa', // violet
-  '#34d399', // emerald
-  '#fbbf24', // amber
-  '#fb7185', // rose
   '#38bdf8', // sky
+  '#60a5fa', // blue
+  '#818cf8', // indigo
+  '#a78bfa', // violet
+  '#c084fc', // purple
+  '#e879f9', // fuchsia
   '#f472b6', // pink
+  '#fb7185', // rose
+  '#f87171', // red
+  '#fb923c', // orange
+  '#fbbf24', // amber
+  '#facc15', // yellow
   '#a3e635', // lime
+  '#4ade80', // green
+  '#34d399', // emerald
 ];
 
 const MAIL_FOLDERS = ['inbox', 'spam', 'trash'];
@@ -208,6 +216,13 @@ function sanitizeEmailHtml(rawHtml) {
     },
     disallowedTagsMode: 'discard',
   });
+}
+
+function hasEmailImages(safeHtml) {
+  if (typeof safeHtml !== 'string' || !safeHtml.trim()) {
+    return false;
+  }
+  return /<img\b[^>]*\bsrc\s*=\s*["']?[^"'\s>]+/i.test(safeHtml);
 }
 
 function buildSnippet(text, maxLength = 150) {
@@ -484,6 +499,7 @@ module.exports = {
   serializeJsonForScript,
   sanitizeImapPort,
   sanitizeEmailHtml,
+  hasEmailImages,
   buildSnippet,
   extractOtpCodes,
   MAX_PINNED_ACCOUNTS,

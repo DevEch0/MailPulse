@@ -118,23 +118,40 @@ window.mailPulseApp = function mailPulseApp() {
       syncCooldownSec: Number(initial.syncCooldownSec || 30),
     },
 
-    // Feed pagination (latest 3 + scroll-up 10 older chunks)
+    // Feed pagination (latest 3 + scroll-down 10 older chunks) & pull-to-refresh
     oldestUid: null,
     hasMoreHistory: true,
+    historyCacheExhausted: false,
+    noMoreServerHistory: false,
     loadingFeed: false,
     loadingHistory: false,
+    loadingServerHistory: false,
     feedError: '',
+    _historyCooldownUntil: 0,
+    _lastScrollTop: 0,
+    pullRefreshing: false,
+    pullDistance: 0,
+    pullThreshold: 64,
+    pullActive: false,
+    _pullStartX: null,
+    _pullStartY: null,
+    _pullTracking: false,
 
     // Search
     searchQuery: '',
     searchActive: false,
     searchLoading: false,
 
-    // Reader pane
+    // Reader pane & image loading preference
     readerOpen: false,
     loadingMessage: false,
     deletingMessage: false,
     restoringMessage: false,
+    togglingReadIds: {},
+    togglingStarIds: {},
+    loadImagesAuto: true,
+    savingImagePref: false,
+    loadedImageMessageIds: {},
     selectedMessage: null,
     readerMode: 'html',
 
@@ -144,7 +161,12 @@ window.mailPulseApp = function mailPulseApp() {
     showAdvancedImap: false,
     accountFormSaving: false,
     accountFormError: '',
-    colorPalette: ['#22d3ee', '#a78bfa', '#34d399', '#fbbf24', '#fb7185', '#38bdf8', '#f472b6', '#a3e635'],
+    colorPalette: [
+      '#22d3ee', '#38bdf8', '#60a5fa', '#818cf8',
+      '#a78bfa', '#c084fc', '#e879f9', '#f472b6',
+      '#fb7185', '#f87171', '#fb923c', '#fbbf24',
+      '#facc15', '#a3e635', '#4ade80', '#34d399',
+    ],
     accountForm: {
       mode: 'create',
       id: null,
@@ -722,6 +744,9 @@ window.mailPulseApp = function mailPulseApp() {
         this._folderSynced = {};
         this.oldestUid = null;
         this.hasMoreHistory = false;
+        this.historyCacheExhausted = false;
+        this.noMoreServerHistory = false;
+        this.loadingServerHistory = false;
         this.closeReader();
         this.loadStats();
         if (this.settingsModalOpen) {
@@ -744,6 +769,9 @@ window.mailPulseApp = function mailPulseApp() {
         this.apiFetch('/api/preferences').catch(() => null),
       ]);
       const prefs = prefsRes && prefsRes.preferences ? prefsRes.preferences : null;
+      if (prefs && typeof prefs.loadImagesAuto === 'boolean') {
+        this.loadImagesAuto = prefs.loadImagesAuto;
+      }
       if (prefs && prefs.lastView === 'account' && prefs.lastAccountId) {
         const listRes = await this.apiFetch('/api/accounts').catch(() => null);
         const accounts = listRes && Array.isArray(listRes.accounts) ? listRes.accounts : [];
@@ -762,6 +790,29 @@ window.mailPulseApp = function mailPulseApp() {
         method: 'PUT',
         body: JSON.stringify({ lastView, lastAccountId }),
       }).catch(() => {});
+    },
+
+    async toggleLoadImagesAuto() {
+      if (this.savingImagePref) return;
+      const prev = this.loadImagesAuto;
+      const next = !prev;
+      this.loadImagesAuto = next;
+      this.savingImagePref = true;
+      try {
+        await this.apiFetch('/api/preferences', {
+          method: 'PUT',
+          body: JSON.stringify({ loadImagesAuto: next }),
+        });
+        this.pushToast(
+          next ? 'Images will now load automatically.' : 'Images will stay hidden until you click Load images.',
+          'info',
+        );
+      } catch (err) {
+        this.loadImagesAuto = prev;
+        this.pushToast(err.message || 'Could not update image setting.', 'error');
+      } finally {
+        this.savingImagePref = false;
+      }
     },
 
     async loadStats() {
@@ -794,6 +845,9 @@ window.mailPulseApp = function mailPulseApp() {
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = null;
         this.hasMoreHistory = false;
+        this.historyCacheExhausted = false;
+        this.noMoreServerHistory = false;
+        this.loadingServerHistory = false;
 
         const syncKey = `all:${folder}`;
         const hasStaleAccount = this.accounts.some((acc) => !this.isAccountSyncedRecently(acc, folder));
@@ -817,6 +871,10 @@ window.mailPulseApp = function mailPulseApp() {
       this.closeReader();
       this.oldestUid = null;
       this.hasMoreHistory = true;
+      this.historyCacheExhausted = false;
+      this.noMoreServerHistory = false;
+      this.loadingServerHistory = false;
+      this._lastScrollTop = 0;
       if (persist) {
         this.saveLastViewPreference('account', accountId);
       }
@@ -830,6 +888,8 @@ window.mailPulseApp = function mailPulseApp() {
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = data.oldestUid;
         this.hasMoreHistory = Boolean(data.hasMore);
+        this.historyCacheExhausted = !Boolean(data.hasMoreCached);
+        this.noMoreServerHistory = false;
 
         const syncKey = `${accountId}:${folder}`;
         const shouldAutoSyncInbox = this.messages.length === 0 && this.filterMode === 'all' && data.account && !data.account.lastSyncedAt;
@@ -886,6 +946,12 @@ window.mailPulseApp = function mailPulseApp() {
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = data.oldestUid;
         this.hasMoreHistory = Boolean(data.hasMore);
+        if (typeof data.hasMoreCached === 'boolean') {
+          this.historyCacheExhausted = !data.hasMoreCached;
+          if (data.hasMoreCached || data.hasMoreOnServer) {
+            this.noMoreServerHistory = false;
+          }
+        }
         this.setAccountFetchFailed(accountId, false);
         if (folder === 'inbox' && !data.skipped) {
           this.clearAccountActionsOverride(accountId);
@@ -979,24 +1045,118 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
-    // Scroll-up handler: loads older history in chunks of 10 when near top
+    // Scroll-down handler: load older cached emails in chunks of 10 strictly at the very bottom end
     onFeedScroll(event) {
-      if (this.activeView !== 'account' || this.searchActive || this.loadingHistory || !this.hasMoreHistory) {
+      const el = event.target;
+      const prevTop = this._lastScrollTop || 0;
+      const curTop = el ? el.scrollTop : 0;
+      this._lastScrollTop = curTop;
+
+      if (curTop <= prevTop) {
         return;
       }
-      const el = event.target;
-      if (el.scrollTop <= 48 && this.messages.length > 0) {
-        this.loadOlderHistory();
+      if (
+        this.activeView !== 'account'
+        || this.searchActive
+        || this.loadingHistory
+        || this.historyCacheExhausted
+        || this.noMoreServerHistory
+        || this.messages.length === 0
+      ) {
+        return;
+      }
+      if (Date.now() < this._historyCooldownUntil) return;
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
+      if (atBottom) {
+        this.loadOlderHistory({ fetchFromServer: false });
       }
     },
 
-    async loadOlderHistory() {
+    // Touch pull-to-refresh (Gmail-style swipe down only when strictly at top of feed)
+    onFeedTouchStart(event) {
+      if (this.isSyncing || this.pullRefreshing || this.loadingHistory || this.readerOpen) {
+        this._pullTracking = false;
+        return;
+      }
+      const el = this.$refs.feedScroll;
+      if (!el || el.scrollTop > 0 || window.scrollY > 0 || !event.touches || event.touches.length !== 1) {
+        this._pullTracking = false;
+        return;
+      }
+      this._pullStartX = event.touches[0].clientX;
+      this._pullStartY = event.touches[0].clientY;
+      this._pullTracking = true;
+      this.pullActive = false;
+    },
+
+    onFeedTouchMove(event) {
+      if (!this._pullTracking || this.isSyncing || this.pullRefreshing || !event.touches || event.touches.length !== 1) {
+        return;
+      }
+      const el = this.$refs.feedScroll;
+      if (!el || el.scrollTop > 0 || window.scrollY > 0) {
+        this._pullTracking = false;
+        this._pullStartX = null;
+        this._pullStartY = null;
+        this.pullActive = false;
+        this.pullDistance = 0;
+        return;
+      }
+      const deltaX = event.touches[0].clientX - (this._pullStartX ?? event.touches[0].clientX);
+      const rawDelta = event.touches[0].clientY - (this._pullStartY ?? event.touches[0].clientY);
+      if (rawDelta <= 0 || Math.abs(deltaX) > Math.abs(rawDelta)) {
+        this.pullActive = false;
+        this.pullDistance = 0;
+        if (rawDelta < -6) {
+          // User is scrolling down through the mail list — stop tracking pull immediately
+          this._pullTracking = false;
+        }
+        return;
+      }
+      if (rawDelta > 14) {
+        if (event.cancelable) event.preventDefault();
+        this.pullActive = true;
+        this.pullDistance = Math.min(88, Math.round((rawDelta - 14) * 0.55));
+      }
+    },
+
+    async onFeedTouchEnd() {
+      if (!this._pullTracking) return;
+      this._pullTracking = false;
+      this._pullStartX = null;
+      this._pullStartY = null;
+      if (this.pullDistance >= this.pullThreshold && !this.isSyncing && !this.pullRefreshing) {
+        this.pullRefreshing = true;
+        this.pullActive = true;
+        this.pullDistance = 54;
+        try {
+          await this.refreshCurrentView();
+        } finally {
+          this.pullRefreshing = false;
+          this.pullActive = false;
+          this.pullDistance = 0;
+        }
+      } else {
+        this.pullActive = false;
+        this.pullDistance = 0;
+      }
+    },
+
+    onFeedTouchCancel() {
+      this._pullTracking = false;
+      this._pullStartX = null;
+      this._pullStartY = null;
+      if (!this.pullRefreshing) {
+        this.pullActive = false;
+        this.pullDistance = 0;
+      }
+    },
+
+    async loadOlderHistory({ fetchFromServer = false } = {}) {
       if (!this.activeAccountId || this.loadingHistory) return;
       this.loadingHistory = true;
+      this.loadingServerHistory = Boolean(fetchFromServer);
       this.feedError = '';
-      const scroller = this.$refs.feedScroll;
-      const prevHeight = scroller ? scroller.scrollHeight : 0;
-      const prevTop = scroller ? scroller.scrollTop : 0;
 
       try {
         const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(this.activeAccountId)}/history`, {
@@ -1005,6 +1165,7 @@ window.mailPulseApp = function mailPulseApp() {
             beforeUid: this.oldestUid,
             limit: 10,
             folder: this.activeFolder,
+            fetchFromServer: Boolean(fetchFromServer),
           }),
         });
         const incoming = Array.isArray(data.messages) ? data.messages : [];
@@ -1013,22 +1174,35 @@ window.mailPulseApp = function mailPulseApp() {
           const uniqueOlder = incoming.filter((m) => !existingIds.has(m._id));
           this.messages = [...this.messages, ...uniqueOlder].sort((a, b) => Number(b.uid) - Number(a.uid));
           this.oldestUid = data.oldestUid ?? this.oldestUid;
-          this.$nextTick(() => {
-            if (scroller) {
-              const delta = scroller.scrollHeight - prevHeight;
-              scroller.scrollTop = Math.max(0, prevTop + (delta > 0 ? delta : 0));
-            }
-          });
-        } else {
-          this.pushToast(`No older emails left in ${this.activeFolderLabel}.`, 'info');
         }
         this.hasMoreHistory = Boolean(data.hasMore);
+        if (typeof data.cacheExhausted === 'boolean') {
+          this.historyCacheExhausted = data.cacheExhausted;
+        } else if (typeof data.hasMoreInCache === 'boolean') {
+          this.historyCacheExhausted = !data.hasMoreInCache;
+        } else if (incoming.length === 0) {
+          this.historyCacheExhausted = true;
+        }
+
+        if (fetchFromServer) {
+          const exhaustedServer = Boolean(data.noMoreOnServer) || incoming.length === 0;
+          this.noMoreServerHistory = exhaustedServer;
+          if (exhaustedServer) {
+            this._historyCooldownUntil = Date.now() + 2000;
+            this.pushToast(`No more older emails in ${this.activeFolderLabel} on the server.`, 'info');
+          }
+        } else if (incoming.length === 0) {
+          this._historyCooldownUntil = Date.now() + 800;
+        }
+
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         this.loadStats();
       } catch (err) {
+        this._historyCooldownUntil = Date.now() + 2500;
         this.feedError = err.message;
       } finally {
         this.loadingHistory = false;
+        this.loadingServerHistory = false;
       }
     },
 
@@ -1105,18 +1279,65 @@ window.mailPulseApp = function mailPulseApp() {
       this.selectedMessage = null;
     },
 
-    wrapEmailIframeHtml(safeHtml) {
-      return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: http:;"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*,*::before,*::after{box-sizing:border-box;}html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden;}body{padding:14px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.55;color:#1e293b;background:#ffffff;overflow-wrap:anywhere;word-break:break-word;}img{max-width:100% !important;height:auto !important;}a{color:#0284c7;overflow-wrap:anywhere;}pre{white-space:pre-wrap;background:#f1f5f9;padding:10px;border-radius:6px;overflow-x:auto;}table,tbody,tr,td,th,div,section{max-width:100% !important;min-width:0 !important;}table{width:100% !important;border-collapse:collapse;}td,th{width:auto !important;}</style></head><body>${safeHtml}</body></html>`;
+    emailHasImages(msg) {
+      return Boolean(msg && msg.htmlSafe && /<img\b[^>]*\bsrc\s*=\s*["']?[^"'\s>]+/i.test(msg.htmlSafe));
+    },
+
+    shouldShowImages(msg) {
+      return Boolean(this.loadImagesAuto || (msg && this.loadedImageMessageIds[msg._id]));
+    },
+
+    loadImagesForMessage(msg) {
+      if (!msg || !msg._id) return;
+      this.loadedImageMessageIds = { ...this.loadedImageMessageIds, [msg._id]: true };
+    },
+
+    stripBlockedImages(safeHtml) {
+      if (!safeHtml) return '';
+      return safeHtml.replace(/<img\b([^>]*)>/gi, (_match, attrs) => {
+        const cleaned = String(attrs || '').replace(/\s+\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+        return `<img data-blocked-img="1"${cleaned}>`;
+      });
+    },
+
+    wrapEmailIframeHtml(safeHtml, allowImages = true) {
+      const content = allowImages ? safeHtml : this.stripBlockedImages(safeHtml);
+      const imgCsp = allowImages ? 'img-src https: http:;' : "img-src 'none';";
+      return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; ${imgCsp}"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*,*::before,*::after{box-sizing:border-box;}html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden;}body{padding:14px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:14px;line-height:1.55;color:#1e293b;background:#ffffff;overflow-wrap:anywhere;word-break:break-word;}img{max-width:100% !important;height:auto !important;}img[data-blocked-img="1"]{display:none !important;}a{color:#0284c7;overflow-wrap:anywhere;}pre{white-space:pre-wrap;background:#f1f5f9;padding:10px;border-radius:6px;overflow-x:auto;}table,tbody,tr,td,th,div,section{max-width:100% !important;min-width:0 !important;}table{width:100% !important;border-collapse:collapse;}td,th{width:auto !important;}</style></head><body>${content}</body></html>`;
+    },
+
+    isTogglingStar(id) {
+      return Boolean(id && this.togglingStarIds[id]);
+    },
+
+    isTogglingRead(id) {
+      return Boolean(id && this.togglingReadIds[id]);
     },
 
     async toggleStar(msg) {
-      if (!msg) return;
-      await this.patchMessageState(msg._id, { flagged: !msg.flagged });
+      if (!msg || this.isTogglingStar(msg._id)) return;
+      const id = msg._id;
+      this.togglingStarIds = { ...this.togglingStarIds, [id]: true };
+      try {
+        await this.patchMessageState(id, { flagged: !msg.flagged });
+      } finally {
+        const next = { ...this.togglingStarIds };
+        delete next[id];
+        this.togglingStarIds = next;
+      }
     },
 
     async toggleRead(msg) {
-      if (!msg) return;
-      await this.patchMessageState(msg._id, { seen: !msg.seen });
+      if (!msg || this.isTogglingRead(msg._id)) return;
+      const id = msg._id;
+      this.togglingReadIds = { ...this.togglingReadIds, [id]: true };
+      try {
+        await this.patchMessageState(id, { seen: !msg.seen });
+      } finally {
+        const next = { ...this.togglingReadIds };
+        delete next[id];
+        this.togglingReadIds = next;
+      }
     },
 
     async patchMessageState(id, patch) {
@@ -1271,6 +1492,7 @@ window.mailPulseApp = function mailPulseApp() {
               label: this.accountForm.label,
               host: this.accountForm.host,
               port: this.accountForm.port,
+              color: this.accountForm.color,
               verifyNow: this.accountForm.verifyNow,
             }),
           });
@@ -1776,6 +1998,9 @@ window.mailPulseApp = function mailPulseApp() {
         this._folderSynced = {};
         this.oldestUid = null;
         this.hasMoreHistory = false;
+        this.historyCacheExhausted = false;
+        this.noMoreServerHistory = false;
+        this.loadingServerHistory = false;
         this.closeReader();
         this.cacheClear.open = false;
         this.cacheClear.otpInput = '';

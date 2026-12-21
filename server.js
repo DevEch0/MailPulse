@@ -961,7 +961,9 @@ async function startServer() {
       port,
       secure,
       encryptedAppPassword: encryptSecret(appPassword),
-      color: pickAccountColor(existingCount),
+      color: req.body.color !== undefined && /^#[0-9a-fA-F]{6}$/.test(String(req.body.color))
+        ? String(req.body.color)
+        : pickAccountColor(existingCount),
       status: 'idle',
       lastSyncedAt: null,
       lastError: null,
@@ -1376,7 +1378,7 @@ async function startServer() {
     }
   });
 
-  // --- Account Messages (Indexed projection queries, latest 3 + scroll-up 10-chunk history) ---
+  // --- Account Messages (Indexed projection queries, latest 3 + scroll-down 10-chunk history) ---
   app.get('/api/accounts/:id/messages', requireAuth, async (req, res) => {
     const id = String(req.params.id || '').trim();
     const account = await col.findOne({ _id: `account:${id}`, type: 'account', deleted: { $in: [false, null] } });
@@ -1418,6 +1420,7 @@ async function startServer() {
       messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
       oldestUid,
       hasMoreCached,
+      hasMoreOnServer,
       hasMore: hasMoreCached || hasMoreOnServer,
     });
   });
@@ -1440,7 +1443,9 @@ async function startServer() {
       dbFilter,
       { sort: { uid: -1 }, limit: limit + 1, projection: MESSAGE_SUMMARY_PROJECTION },
     );
-    const hasMore = rows.length > limit || Boolean(syncResult.hasMoreOnServer);
+    const hasMoreCached = rows.length > limit;
+    const hasMoreOnServer = Boolean(syncResult.hasMoreOnServer);
+    const hasMore = hasMoreCached || hasMoreOnServer;
     const items = rows.slice(0, limit);
     const oldestUid = items.length > 0 ? Number(items[items.length - 1].uid) : null;
     const accountMap = await getAccountMap();
@@ -1458,6 +1463,8 @@ async function startServer() {
       accounts,
       messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
       oldestUid,
+      hasMoreCached,
+      hasMoreOnServer,
       hasMore,
     });
   });
@@ -1471,6 +1478,7 @@ async function startServer() {
 
     const chunkSize = Math.min(Math.max(Number(req.body.limit) || 10, 1), 30);
     const folder = normalizeFolder(req.body.folder);
+    const fetchFromServer = req.body.fetchFromServer !== false;
     const beforeUid = req.body.beforeUid !== undefined && req.body.beforeUid !== null && req.body.beforeUid !== ''
       ? Number(req.body.beforeUid)
       : null;
@@ -1487,20 +1495,46 @@ async function startServer() {
     });
     const accountMap = await getAccountMap();
 
-    if (cachedRows.length >= chunkSize) {
-      const items = cachedRows.slice(0, chunkSize);
+    const computeServerMore = async () => {
       const totalCached = await col.countDocuments(countFilter);
       const serverTotal = folder === 'spam'
         ? Number(account.spamTotalMessages || 0)
         : (folder === 'trash' ? Number(account.trashTotalMessages || 0) : Number(account.totalMessages || 0));
-      const serverMore = serverTotal > totalCached;
+      return serverTotal > totalCached;
+    };
+
+    // Cache-only scroll request: never hit IMAP automatically when scrolling down
+    if (!fetchFromServer) {
+      const items = cachedRows.slice(0, chunkSize);
+      const hasMoreInCache = cachedRows.length > chunkSize;
+      const serverMore = await computeServerMore();
       return res.json({
         ok: true,
         folder,
         source: 'cache',
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
-        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
-        hasMore: cachedRows.length > chunkSize || serverMore,
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : beforeUid,
+        hasMoreInCache,
+        cacheExhausted: !hasMoreInCache,
+        hasMoreOnServer: serverMore,
+        hasMore: hasMoreInCache || serverMore,
+      });
+    }
+
+    if (cachedRows.length >= chunkSize) {
+      const items = cachedRows.slice(0, chunkSize);
+      const hasMoreInCache = cachedRows.length > chunkSize;
+      const serverMore = await computeServerMore();
+      return res.json({
+        ok: true,
+        folder,
+        source: 'cache',
+        messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : beforeUid,
+        hasMoreInCache,
+        cacheExhausted: !hasMoreInCache,
+        hasMoreOnServer: serverMore,
+        hasMore: hasMoreInCache || serverMore,
       });
     }
 
@@ -1546,28 +1580,38 @@ async function startServer() {
         projection: MESSAGE_SUMMARY_PROJECTION,
       });
       const items = finalRows.slice(0, chunkSize);
+      const hasMoreInCache = finalRows.length > chunkSize;
+      const hasMoreOnServer = Boolean(result.hasMoreOnServer);
+      const noMoreOnServer = result.messages.length === 0 || !hasMoreOnServer;
 
       return res.json({
         ok: true,
         folder,
         source: 'imap',
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
-        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
-        hasMore: finalRows.length > chunkSize || result.hasMoreOnServer,
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : beforeUid,
+        hasMoreInCache,
+        cacheExhausted: !hasMoreInCache,
+        hasMoreOnServer,
+        noMoreOnServer,
+        hasMore: hasMoreInCache || hasMoreOnServer,
         accounts,
       });
     } catch (err) {
       const error = formatImapError(err);
       io.to('admin').emit('sync:error', { accountId: id, email: account.email, folder, error });
       const items = cachedRows.slice(0, chunkSize);
+      const hasMoreInCache = cachedRows.length > chunkSize;
       return res.status(items.length > 0 ? 200 : 502).json({
         ok: items.length > 0,
         folder,
         source: 'cache',
         error,
         messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
-        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : null,
-        hasMore: cachedRows.length > chunkSize,
+        oldestUid: items.length > 0 ? Number(items[items.length - 1].uid) : beforeUid,
+        hasMoreInCache,
+        cacheExhausted: !hasMoreInCache,
+        hasMore: hasMoreInCache,
       });
     } finally {
       syncInFlight.delete(id);
@@ -1995,7 +2039,7 @@ async function startServer() {
     res.json(payload);
   });
 
-  // --- UI Preferences (last opened mail account persisted in DB) ---
+  // --- UI Preferences (last opened mail account & image loading persisted in DB) ---
   async function getUiPreferences() {
     const doc = await col.findOne({ _id: UI_PREFS_ID, type: 'preference' });
     return {
@@ -2003,6 +2047,7 @@ async function startServer() {
       lastAccountId: doc && typeof doc.lastAccountId === 'string' && doc.lastAccountId.trim()
         ? doc.lastAccountId.trim()
         : null,
+      loadImagesAuto: doc && typeof doc.loadImagesAuto === 'boolean' ? doc.loadImagesAuto : true,
       updatedAt: doc && doc.updatedAt ? doc.updatedAt : null,
     };
   }
@@ -2033,31 +2078,41 @@ async function startServer() {
   });
 
   app.put('/api/preferences', requireAuth, async (req, res) => {
-    const rawView = String(req.body?.lastView || 'all').trim().toLowerCase();
-    const rawAccountId = req.body?.lastAccountId ? String(req.body.lastAccountId).trim() : null;
+    const existing = await getUiPreferences();
+    let lastView = existing.lastView;
+    let lastAccountId = existing.lastAccountId;
+    let loadImagesAuto = existing.loadImagesAuto;
 
-    let lastView = 'all';
-    let lastAccountId = null;
+    if (req.body?.lastView !== undefined || req.body?.lastAccountId !== undefined) {
+      const rawView = String(req.body?.lastView || 'all').trim().toLowerCase();
+      const rawAccountId = req.body?.lastAccountId ? String(req.body.lastAccountId).trim() : null;
+      lastView = 'all';
+      lastAccountId = null;
 
-    if (rawView === 'account' && rawAccountId) {
-      const account = await col.findOne(
-        { _id: `account:${rawAccountId}`, type: 'account', deleted: { $in: [false, null] } },
-        { projection: { id: 1 } },
-      );
-      if (account) {
-        lastView = 'account';
-        lastAccountId = account.id;
+      if (rawView === 'account' && rawAccountId) {
+        const account = await col.findOne(
+          { _id: `account:${rawAccountId}`, type: 'account', deleted: { $in: [false, null] } },
+          { projection: { id: 1 } },
+        );
+        if (account) {
+          lastView = 'account';
+          lastAccountId = account.id;
+        }
       }
+    }
+
+    if (typeof req.body?.loadImagesAuto === 'boolean') {
+      loadImagesAuto = req.body.loadImagesAuto;
     }
 
     const updatedAt = new Date().toISOString();
     await col.updateOne(
       { _id: UI_PREFS_ID },
-      { $set: { type: 'preference', lastView, lastAccountId, updatedAt } },
+      { $set: { type: 'preference', lastView, lastAccountId, loadImagesAuto, updatedAt } },
       { upsert: true },
     );
 
-    res.json({ ok: true, preferences: { lastView, lastAccountId, updatedAt } });
+    res.json({ ok: true, preferences: { lastView, lastAccountId, loadImagesAuto, updatedAt } });
   });
 
   // --- Admin Database Info & OTP-Protected Cache Clear ---
