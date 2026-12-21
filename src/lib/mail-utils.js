@@ -256,8 +256,49 @@ function isLikelyYearOnly(code, context) {
   return !lower.includes('pin') && !lower.includes('otp') && !lower.includes('code is');
 }
 
+const MAX_PINNED_ACCOUNTS = 3;
+
+function toTimestampOrMax(value) {
+  if (!value) return Number.MAX_SAFE_INTEGER;
+  const ms = new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER;
+}
+
+function toOrderOrMax(value) {
+  if (value === null || value === undefined || value === '') return Number.MAX_SAFE_INTEGER;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : Number.MAX_SAFE_INTEGER;
+}
+
+function sortAccountsForDisplay(accounts) {
+  if (!Array.isArray(accounts)) return [];
+  const list = [...accounts];
+  list.sort((a, b) => {
+    const aPinned = Boolean(a && a.pinned);
+    const bPinned = Boolean(b && b.pinned);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
+
+    const orderDiff = toOrderOrMax(a && a.sortOrder) - toOrderOrMax(b && b.sortOrder);
+    if (orderDiff !== 0) return orderDiff;
+
+    if (aPinned && bPinned) {
+      const pinDiff = toTimestampOrMax(a && a.pinnedAt) - toTimestampOrMax(b && b.pinnedAt);
+      if (pinDiff !== 0) return pinDiff;
+    }
+
+    const createdDiff = toTimestampOrMax(a && a.createdAt) - toTimestampOrMax(b && b.createdAt);
+    if (createdDiff !== 0) return createdDiff;
+
+    return String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+  });
+  return list;
+}
+
 function sanitizeAccountForClient(account) {
   if (!account) return null;
+  const sortOrderNum = account.sortOrder === null || account.sortOrder === undefined || account.sortOrder === ''
+    ? NaN
+    : Number(account.sortOrder);
   return {
     id: account.id,
     email: account.email,
@@ -273,6 +314,9 @@ function sanitizeAccountForClient(account) {
     totalMessages: Number(account.totalMessages || 0),
     unreadCount: Number(account.unreadCount || 0),
     indexedCount: Number(account.indexedCount || 0),
+    pinned: Boolean(account.pinned),
+    pinnedAt: account.pinnedAt || null,
+    sortOrder: Number.isFinite(sortOrderNum) ? sortOrderNum : null,
     createdAt: account.createdAt || null,
     updatedAt: account.updatedAt || null,
   };
@@ -411,6 +455,8 @@ module.exports = {
   sanitizeEmailHtml,
   buildSnippet,
   extractOtpCodes,
+  MAX_PINNED_ACCOUNTS,
+  sortAccountsForDisplay,
   sanitizeAccountForClient,
   sanitizeMessageSummary,
   mergeLatestPerAccount,

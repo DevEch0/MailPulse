@@ -293,55 +293,130 @@
           </button>
         </div>
 
-        <div class="mt-5 flex items-center justify-between px-3 pb-2">
-          <span class="text-xs font-medium text-slate-300">Saved Accounts</span>
-          <span class="font-mono text-xs tabular-nums text-slate-300" x-text="accounts.length"></span>
+        <div x-show="accounts.length === 0" class="mt-5">
+          <div class="flex items-center justify-between px-3 pb-2">
+            <span class="text-xs font-medium text-slate-300">Saved Accounts</span>
+            <span class="font-mono text-xs tabular-nums text-slate-300">0</span>
+          </div>
+          <div class="rounded-xl border border-dashed border-white/20 px-3.5 py-4 text-center text-xs text-slate-300">
+            No Gmail accounts added yet.
+          </div>
         </div>
 
-        <div x-show="accounts.length === 0" class="rounded-xl border border-dashed border-white/20 px-3.5 py-4 text-center text-xs text-slate-300">
-          No Gmail accounts added yet.
-        </div>
-
-        <ul class="space-y-1">
-          <template x-for="acc in accounts" :key="acc.id">
-            <li
-              class="group flex items-center gap-1 rounded-xl transition-colors"
-              :class="activeView === 'account' && activeAccountId === acc.id ? 'bg-cyan-400/15 ring-1 ring-inset ring-cyan-400/30' : 'hover:bg-white/[0.06]'"
-            >
-              <button
-                type="button"
-                @click="selectAccount(acc.id); mobileDrawerOpen = false"
-                class="flex min-h-[48px] min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left"
-              >
-                <span class="h-2.5 w-2.5 shrink-0 rounded-full" :style="`background-color: ${acc.color}`"></span>
-                <span class="min-w-0 flex-1">
-                  <span class="block truncate text-sm font-medium" :class="activeView === 'account' && activeAccountId === acc.id ? 'text-white' : 'text-slate-200'" x-text="acc.label"></span>
-                  <span class="block truncate font-mono text-[11px] text-slate-300" x-text="acc.email"></span>
-                </span>
-                <span
-                  x-show="acc.status === 'error'"
-                  class="text-[11px] font-medium text-rose-300 shrink-0"
-                  title="Sync error — check app password"
-                >!</span>
-                <span
-                  x-show="acc.unreadCount > 0"
-                  class="font-mono text-xs tabular-nums text-cyan-300 shrink-0"
-                  x-text="acc.unreadCount"
-                ></span>
-              </button>
-              <button
-                type="button"
-                @click="openEditAccountModal(acc); mobileDrawerOpen = false"
-                :aria-label="'Edit ' + acc.email"
-                class="mr-1.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-cyan-200 lg:opacity-70 lg:group-hover:opacity-100"
-              >
-                <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125"/>
+        <template x-for="section in accountSections" :key="section.key">
+          <div class="mt-5" x-show="accounts.length > 0">
+            <div class="flex items-center justify-between px-3 pb-2">
+              <span class="inline-flex items-center gap-1.5 text-xs font-medium" :class="section.accentClass">
+                <svg x-show="section.isPinned" class="h-3.5 w-3.5 text-amber-300" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M16 3a1 1 0 0 1 .707 1.707L15.414 6l3.293 3.293a1 1 0 0 1-1.414 1.414L16.586 10l-3.879 3.879.707.707a1 1 0 0 1-1.414 1.414L9.293 13.293l-4.586 4.586a1 1 0 0 1-1.414-1.414l4.586-4.586L5.172 9.172a1 1 0 0 1 1.414-1.414l.707.707L11.172 4.586 10.465 3.879a1 1 0 0 1 1.414-1.414L15.172 5.758 16 4.93V3Z"/>
                 </svg>
-              </button>
-            </li>
-          </template>
-        </ul>
+                <span x-text="section.label"></span>
+              </span>
+              <span class="font-mono text-xs tabular-nums" :class="section.accentClass" x-text="section.countText"></span>
+            </div>
+
+            <ul class="space-y-1">
+              <template x-for="(acc, idx) in section.items" :key="acc.id">
+                <li
+                  draggable="true"
+                  @dragstart="onAccountDragStart(acc, $event)"
+                  @dragover.prevent="onAccountDragOver(acc, $event)"
+                  @dragleave="onAccountDragLeave(acc)"
+                  @drop.prevent="onAccountDrop(acc, $event)"
+                  @dragend="onAccountDragEnd()"
+                  class="group flex items-center gap-0.5 rounded-xl transition-all cursor-grab active:cursor-grabbing"
+                  :class="[
+                    activeView === 'account' && activeAccountId === acc.id
+                      ? 'bg-cyan-400/15 ring-1 ring-inset ring-cyan-400/30'
+                      : (acc.pinned ? 'bg-amber-400/[0.05] hover:bg-amber-400/[0.10]' : 'hover:bg-white/[0.06]'),
+                    draggedAccountId === acc.id ? 'opacity-45' : '',
+                    dragOverAccountId === acc.id ? 'ring-1 ring-cyan-400/70 bg-cyan-400/12' : '',
+                  ]"
+                >
+                  <button
+                    type="button"
+                    @click="selectAccount(acc.id); mobileDrawerOpen = false"
+                    class="flex min-h-[48px] min-w-0 flex-1 items-center gap-2 pl-2.5 pr-1 py-2 text-left"
+                  >
+                    <span class="h-2.5 w-2.5 shrink-0 rounded-full" :style="`background-color: ${acc.color}`"></span>
+                    <span class="min-w-0 flex-1">
+                      <span class="block truncate text-sm font-medium" :class="activeView === 'account' && activeAccountId === acc.id ? 'text-white' : 'text-slate-200'" x-text="acc.label"></span>
+                      <span class="block truncate font-mono text-[11px] text-slate-300" x-text="acc.email"></span>
+                    </span>
+                    <span
+                      x-show="acc.status === 'error'"
+                      class="text-[11px] font-medium text-rose-300 shrink-0"
+                      title="Sync error — check app password"
+                    >!</span>
+                    <span
+                      x-show="acc.unreadCount > 0"
+                      class="font-mono text-xs tabular-nums text-cyan-300 shrink-0"
+                      x-text="acc.unreadCount"
+                    ></span>
+                  </button>
+
+                  <div class="flex shrink-0 items-center gap-0.5 pr-1">
+                    <div x-show="section.items.length > 1" class="flex flex-col lg:hidden lg:group-hover:flex lg:group-focus-within:flex">
+                      <button
+                        type="button"
+                        @click.stop="moveAccount(acc, -1)"
+                        :disabled="idx === 0 || reorderingAccounts"
+                        :aria-label="'Move ' + acc.email + ' up'"
+                        title="Move up"
+                        class="flex h-4 w-4.5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-cyan-200 disabled:opacity-25 disabled:pointer-events-none"
+                      >
+                        <svg class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 15.75 7.5-7.5 7.5 7.5"/></svg>
+                      </button>
+                      <button
+                        type="button"
+                        @click.stop="moveAccount(acc, 1)"
+                        :disabled="idx === section.items.length - 1 || reorderingAccounts"
+                        :aria-label="'Move ' + acc.email + ' down'"
+                        title="Move down"
+                        class="flex h-4 w-4.5 items-center justify-center rounded text-slate-400 hover:bg-white/10 hover:text-cyan-200 disabled:opacity-25 disabled:pointer-events-none"
+                      >
+                        <svg class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5"/></svg>
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      @click.stop="togglePinAccount(acc)"
+                      :aria-label="(acc.pinned ? 'Unpin ' : 'Pin ') + acc.email"
+                      :aria-pressed="acc.pinned ? 'true' : 'false'"
+                      :aria-disabled="(!acc.pinned && pinnedAccountsCount >= MAX_PINNED_ACCOUNTS) ? 'true' : 'false'"
+                      :title="acc.pinned ? 'Unpin account' : (pinnedAccountsCount >= MAX_PINNED_ACCOUNTS ? 'Max 3 pinned accounts' : 'Pin account to top')"
+                      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors"
+                      :class="acc.pinned
+                        ? 'bg-amber-400/15 text-amber-300 hover:bg-amber-400/25'
+                        : (pinnedAccountsCount >= MAX_PINNED_ACCOUNTS
+                          ? 'text-slate-500 opacity-45 hover:bg-white/5'
+                          : 'text-slate-400 hover:bg-white/10 hover:text-amber-300 lg:opacity-45 lg:group-hover:opacity-100 lg:focus-visible:opacity-100')"
+                    >
+                      <svg x-show="acc.pinned" class="h-3.5 w-3.5" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M16 3a1 1 0 0 1 .707 1.707L15.414 6l3.293 3.293a1 1 0 0 1-1.414 1.414L16.586 10l-3.879 3.879.707.707a1 1 0 0 1-1.414 1.414L9.293 13.293l-4.586 4.586a1 1 0 0 1-1.414-1.414l4.586-4.586L5.172 9.172a1 1 0 0 1 1.414-1.414l.707.707L11.172 4.586 10.465 3.879a1 1 0 0 1 1.414-1.414L15.172 5.758 16 4.93V3Z"/>
+                      </svg>
+                      <svg x-show="!acc.pinned" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 17v5m-5.5-9.5L9 10V5.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1V10l2.5 2.5a1 1 0 0 1-.707 1.707H7.207a1 1 0 0 1-.707-1.707Z"/>
+                      </svg>
+                    </button>
+
+                    <button
+                      type="button"
+                      @click.stop="openEditAccountModal(acc); mobileDrawerOpen = false"
+                      :aria-label="'Edit ' + acc.email"
+                      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-cyan-200 lg:opacity-65 lg:group-hover:opacity-100 lg:focus-visible:opacity-100"
+                    >
+                      <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Zm0 0L19.5 7.125"/>
+                      </svg>
+                    </button>
+                  </div>
+                </li>
+              </template>
+            </ul>
+          </div>
+        </template>
       </nav>
 
       <!-- Sidebar Footer -->

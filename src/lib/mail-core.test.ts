@@ -261,3 +261,63 @@ test('memory DB getCacheStorageStats counts only cached message documents and ex
   assert.ok(stats.dbStorageBytes > stats.usedBytes);
   assert.equal(stats.totalBytes, 1024 * 1024);
 });
+
+test('sortAccountsForDisplay keeps pinned accounts first, respects sortOrder/pinnedAt, and handles legacy accounts', () => {
+  assert.equal(mailUtils.MAX_PINNED_ACCOUNTS, 3);
+
+  const raw = [
+    { id: 'legacy_b', email: 'b@gmail.com', createdAt: '2026-01-02T00:00:00.000Z' },
+    { id: 'unpinned_first', email: 'u1@gmail.com', pinned: false, sortOrder: 0, createdAt: '2026-01-05T00:00:00.000Z' },
+    { id: 'pinned_second', email: 'p2@gmail.com', pinned: true, sortOrder: 1, pinnedAt: '2026-02-01T00:00:00.000Z', createdAt: '2026-01-04T00:00:00.000Z' },
+    { id: 'legacy_a', email: 'a@gmail.com', createdAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'pinned_first', email: 'p1@gmail.com', pinned: true, sortOrder: 0, pinnedAt: '2026-02-02T00:00:00.000Z', createdAt: '2026-01-03T00:00:00.000Z' },
+    { id: 'pinned_legacy', email: 'pl@gmail.com', pinned: true, pinnedAt: '2026-02-03T00:00:00.000Z', createdAt: '2026-01-06T00:00:00.000Z' },
+  ];
+
+  const sorted = mailUtils.sortAccountsForDisplay(raw);
+  assert.deepEqual(
+    sorted.map((a) => a.id),
+    ['pinned_first', 'pinned_second', 'pinned_legacy', 'unpinned_first', 'legacy_a', 'legacy_b'],
+  );
+
+  // When pinned sortOrder is missing, tie-break by pinnedAt ascending
+  const pinnedByTime = mailUtils.sortAccountsForDisplay([
+    { id: 'p_later', pinned: true, pinnedAt: '2026-03-02T00:00:00.000Z' },
+    { id: 'p_earlier', pinned: true, pinnedAt: '2026-03-01T00:00:00.000Z' },
+  ]);
+  assert.deepEqual(pinnedByTime.map((a) => a.id), ['p_earlier', 'p_later']);
+});
+
+test('sanitizeAccountForClient exposes pinned, pinnedAt, and sortOrder with safe defaults for legacy records', () => {
+  const legacy = mailUtils.sanitizeAccountForClient({
+    id: 'acc_legacy',
+    email: 'legacy@gmail.com',
+    encryptedAppPassword: 'secret',
+  });
+  assert.ok(legacy);
+  assert.equal(legacy.pinned, false);
+  assert.equal(legacy.pinnedAt, null);
+  assert.equal(legacy.sortOrder, null);
+
+  const pinned = mailUtils.sanitizeAccountForClient({
+    id: 'acc_pinned',
+    email: 'pinned@gmail.com',
+    encryptedAppPassword: 'secret',
+    pinned: true,
+    pinnedAt: '2026-05-01T10:00:00.000Z',
+    sortOrder: 2,
+  });
+  assert.ok(pinned);
+  assert.equal(pinned.pinned, true);
+  assert.equal(pinned.pinnedAt, '2026-05-01T10:00:00.000Z');
+  assert.equal(pinned.sortOrder, 2);
+
+  // Invalid numeric string becomes null
+  const invalid = mailUtils.sanitizeAccountForClient({
+    id: 'acc_bad',
+    email: 'bad@gmail.com',
+    sortOrder: '',
+  });
+  assert.ok(invalid);
+  assert.equal(invalid.sortOrder, null);
+});

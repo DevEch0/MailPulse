@@ -24,6 +24,8 @@ const {
   sanitizeImapPort,
   assertPublicImapHost,
   serializeJsonForScript,
+  MAX_PINNED_ACCOUNTS,
+  sortAccountsForDisplay,
   sanitizeAccountForClient,
   sanitizeMessageSummary,
   mergeLatestPerAccount,
@@ -438,8 +440,9 @@ async function startServer() {
       }),
     );
 
-    accountsCache = { data: enriched, expiresAt: now + ACCOUNTS_CACHE_TTL_MS };
-    return enriched;
+    const sorted = sortAccountsForDisplay(enriched);
+    accountsCache = { data: sorted, expiresAt: now + ACCOUNTS_CACHE_TTL_MS };
+    return sorted;
   }
 
   async function getAccountMap() {
@@ -956,6 +959,112 @@ async function startServer() {
     }
 
     res.status(201).json({ ok: true, account: created, accounts });
+  });
+
+  app.put('/api/accounts/reorder', requireAuth, async (req, res) => {
+    const orderedIds = Array.isArray(req.body.orderedIds)
+      ? Array.from(new Set(req.body.orderedIds.map((id) => String(id || '').trim()).filter(Boolean)))
+      : null;
+
+    if (!orderedIds) {
+      return res.status(400).json({ error: 'orderedIds must be an array of account IDs.' });
+    }
+
+    const existingAccounts = sortAccountsForDisplay(await col.find({ type: 'account' }));
+    const byId = new Map(existingAccounts.map((acc) => [acc.id, acc]));
+    const rankMap = new Map(orderedIds.map((id, idx) => [id, idx]));
+
+    const reorderGroup = (group) => group
+      .map((acc, fallbackIdx) => ({
+        acc,
+        rank: rankMap.has(acc.id) ? rankMap.get(acc.id) : orderedIds.length + fallbackIdx,
+      }))
+      .sort((a, b) => a.rank - b.rank)
+      .map((entry) => entry.acc);
+
+    const pinnedOrdered = reorderGroup(existingAccounts.filter((acc) => Boolean(acc.pinned)));
+    const unpinnedOrdered = reorderGroup(existingAccounts.filter((acc) => !acc.pinned));
+    const nowIso = new Date().toISOString();
+
+    const ops = [];
+    pinnedOrdered.forEach((acc, idx) => {
+      if (!byId.has(acc.id)) return;
+      ops.push(col.updateOne(
+        { _id: `account:${acc.id}`, type: 'account' },
+        { $set: { sortOrder: idx, updatedAt: nowIso } },
+      ));
+    });
+    unpinnedOrdered.forEach((acc, idx) => {
+      if (!byId.has(acc.id)) return;
+      ops.push(col.updateOne(
+        { _id: `account:${acc.id}`, type: 'account' },
+        { $set: { sortOrder: idx, updatedAt: nowIso } },
+      ));
+    });
+
+    await Promise.all(ops);
+    invalidateDataCaches();
+
+    const accounts = await getAccountsWithCounts(true);
+    io.to('admin').emit('account:reordered', { accounts });
+    res.json({ ok: true, accounts });
+  });
+
+  app.patch('/api/accounts/:id/pin', requireAuth, async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const existing = await col.findOne({ _id: `account:${id}`, type: 'account' });
+    if (!existing) {
+      return res.status(404).json({ error: 'Email account not found.' });
+    }
+
+    const wantPinned = Boolean(req.body && req.body.pinned);
+    const alreadyPinned = Boolean(existing.pinned);
+    if (wantPinned === alreadyPinned) {
+      const accounts = await getAccountsWithCounts(true);
+      const current = accounts.find((a) => a.id === id);
+      return res.json({ ok: true, account: current, accounts });
+    }
+
+    const nowIso = new Date().toISOString();
+    if (wantPinned) {
+      const currentPinned = await col.find({ type: 'account', pinned: true });
+      if (currentPinned.length >= MAX_PINNED_ACCOUNTS) {
+        return res.status(400).json({ error: `You can pin up to ${MAX_PINNED_ACCOUNTS} accounts.` });
+      }
+      const maxPinnedSort = currentPinned.reduce((max, acc) => {
+        const num = Number(acc.sortOrder);
+        return Number.isFinite(num) ? Math.max(max, num) : max;
+      }, -1);
+      await col.updateOne(
+        { _id: `account:${id}`, type: 'account' },
+        {
+          $set: {
+            pinned: true,
+            pinnedAt: nowIso,
+            sortOrder: maxPinnedSort + 1,
+            updatedAt: nowIso,
+          },
+        },
+      );
+    } else {
+      await col.updateOne(
+        { _id: `account:${id}`, type: 'account' },
+        {
+          $set: {
+            pinned: false,
+            pinnedAt: null,
+            sortOrder: null,
+            updatedAt: nowIso,
+          },
+        },
+      );
+    }
+
+    invalidateDataCaches();
+    const accounts = await getAccountsWithCounts(true);
+    const updated = accounts.find((a) => a.id === id);
+    io.to('admin').emit('account:updated', { account: updated, accounts });
+    res.json({ ok: true, account: updated, accounts });
   });
 
   app.put('/api/accounts/:id', requireAuth, async (req, res) => {

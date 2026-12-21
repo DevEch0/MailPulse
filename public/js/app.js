@@ -93,6 +93,11 @@ window.mailPulseApp = function mailPulseApp() {
 
     // Data
     accounts: [],
+    MAX_PINNED_ACCOUNTS: 3,
+    draggedAccountId: null,
+    dragOverAccountId: null,
+    pinningAccountIds: {},
+    reorderingAccounts: false,
     messages: [],
     searchResults: [],
     stats: {
@@ -192,6 +197,56 @@ window.mailPulseApp = function mailPulseApp() {
     get currentAccount() {
       if (!this.activeAccountId) return null;
       return this.accounts.find((a) => a.id === this.activeAccountId) || null;
+    },
+
+    get pinnedAccounts() {
+      return this.accounts.filter((a) => Boolean(a.pinned));
+    },
+
+    get unpinnedAccounts() {
+      return this.accounts.filter((a) => !a.pinned);
+    },
+
+    get pinnedAccountsCount() {
+      return this.pinnedAccounts.length;
+    },
+
+    get accountSections() {
+      const pinned = this.pinnedAccounts;
+      const unpinned = this.unpinnedAccounts;
+      if (pinned.length === 0) {
+        return [
+          {
+            key: 'saved',
+            label: 'Saved Accounts',
+            countText: String(this.accounts.length),
+            accentClass: 'text-slate-300',
+            isPinned: false,
+            items: unpinned,
+          },
+        ];
+      }
+      const sections = [
+        {
+          key: 'pinned',
+          label: 'Pinned',
+          countText: `${pinned.length}/${this.MAX_PINNED_ACCOUNTS}`,
+          accentClass: 'text-amber-300',
+          isPinned: true,
+          items: pinned,
+        },
+      ];
+      if (unpinned.length > 0) {
+        sections.push({
+          key: 'others',
+          label: 'Other Accounts',
+          countText: String(unpinned.length),
+          accentClass: 'text-slate-300',
+          isPinned: false,
+          items: unpinned,
+        });
+      }
+      return sections;
     },
 
     get activeFolder() {
@@ -520,8 +575,15 @@ window.mailPulseApp = function mailPulseApp() {
         this.loadStats();
       });
       socket.on('account:updated', (data) => {
-        if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        if (Object.keys(this.pinningAccountIds).length === 0 && !this.reorderingAccounts && Array.isArray(data.accounts)) {
+          this.accounts = data.accounts;
+        }
         this.loadStats();
+      });
+      socket.on('account:reordered', (data) => {
+        if (Object.keys(this.pinningAccountIds).length === 0 && !this.reorderingAccounts && Array.isArray(data.accounts)) {
+          this.accounts = data.accounts;
+        }
       });
       socket.on('account:deleted', (data) => {
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
@@ -1133,6 +1195,157 @@ window.mailPulseApp = function mailPulseApp() {
         this.pushToast('Account removed.', 'info');
       } catch (err) {
         this.pushToast(err.message, 'error');
+      }
+    },
+
+    async togglePinAccount(acc) {
+      if (!acc || this.pinningAccountIds[acc.id]) return;
+      const wantPinned = !acc.pinned;
+      if (wantPinned && this.pinnedAccountsCount >= this.MAX_PINNED_ACCOUNTS) {
+        this.pushToast(`You can pin up to ${this.MAX_PINNED_ACCOUNTS} accounts.`, 'error');
+        return;
+      }
+
+      const previous = [...this.accounts];
+      const nowIso = new Date().toISOString();
+      const updatedLocal = {
+        ...acc,
+        pinned: wantPinned,
+        pinnedAt: wantPinned ? nowIso : null,
+        sortOrder: wantPinned ? this.pinnedAccounts.length : null,
+      };
+      const remaining = this.accounts.filter((a) => a.id !== acc.id);
+      const nextPinned = wantPinned
+        ? [...remaining.filter((a) => Boolean(a.pinned)), updatedLocal]
+        : remaining.filter((a) => Boolean(a.pinned));
+      const nextUnpinned = wantPinned
+        ? remaining.filter((a) => !a.pinned)
+        : [...remaining.filter((a) => !a.pinned), updatedLocal];
+      this.accounts = [...nextPinned, ...nextUnpinned];
+
+      this.pinningAccountIds = { ...this.pinningAccountIds, [acc.id]: true };
+      try {
+        const data = await this.apiFetch(`/api/accounts/${encodeURIComponent(acc.id)}/pin`, {
+          method: 'PATCH',
+          body: JSON.stringify({ pinned: wantPinned }),
+        });
+        const remainingPending = { ...this.pinningAccountIds };
+        delete remainingPending[acc.id];
+        this.pinningAccountIds = remainingPending;
+        if (Object.keys(remainingPending).length === 0 && Array.isArray(data.accounts)) {
+          this.accounts = data.accounts;
+        }
+        this.pushToast(wantPinned ? `Pinned ${acc.label || acc.email}.` : `Unpinned ${acc.label || acc.email}.`, 'info');
+      } catch (err) {
+        const remainingPending = { ...this.pinningAccountIds };
+        delete remainingPending[acc.id];
+        this.pinningAccountIds = remainingPending;
+        if (Object.keys(remainingPending).length === 0) {
+          this.accounts = previous;
+        }
+        this.pushToast(err.message, 'error');
+      }
+    },
+
+    onAccountDragStart(acc, event) {
+      if (!acc || this.reorderingAccounts) return;
+      this.draggedAccountId = acc.id;
+      this.dragOverAccountId = null;
+      if (event && event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move';
+        try {
+          event.dataTransfer.setData('text/plain', acc.id);
+        } catch {
+          // Ignore browsers that block setData
+        }
+      }
+    },
+
+    onAccountDragOver(acc, event) {
+      if (!this.draggedAccountId || !acc || this.draggedAccountId === acc.id) return;
+      const dragged = this.accounts.find((a) => a.id === this.draggedAccountId);
+      if (!dragged || Boolean(dragged.pinned) !== Boolean(acc.pinned)) return;
+      if (event && event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'move';
+      }
+      if (this.dragOverAccountId !== acc.id) {
+        this.dragOverAccountId = acc.id;
+      }
+    },
+
+    onAccountDragLeave(acc) {
+      if (acc && this.dragOverAccountId === acc.id) {
+        this.dragOverAccountId = null;
+      }
+    },
+
+    async onAccountDrop(targetAcc, event) {
+      if (event) event.preventDefault();
+      const sourceId = this.draggedAccountId || (event && event.dataTransfer ? event.dataTransfer.getData('text/plain') : '');
+      this.draggedAccountId = null;
+      this.dragOverAccountId = null;
+
+      if (!sourceId || !targetAcc || sourceId === targetAcc.id || this.reorderingAccounts) return;
+      const sourceAcc = this.accounts.find((a) => a.id === sourceId);
+      if (!sourceAcc || Boolean(sourceAcc.pinned) !== Boolean(targetAcc.pinned)) return;
+
+      const isPinned = Boolean(sourceAcc.pinned);
+      const group = [...(isPinned ? this.pinnedAccounts : this.unpinnedAccounts)];
+      const fromIdx = group.findIndex((a) => a.id === sourceId);
+      const toIdx = group.findIndex((a) => a.id === targetAcc.id);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return;
+
+      const [moved] = group.splice(fromIdx, 1);
+      group.splice(toIdx, 0, moved);
+
+      const nextAccounts = isPinned
+        ? [...group, ...this.unpinnedAccounts]
+        : [...this.pinnedAccounts, ...group];
+
+      await this.persistAccountOrder(nextAccounts);
+    },
+
+    onAccountDragEnd() {
+      this.draggedAccountId = null;
+      this.dragOverAccountId = null;
+    },
+
+    async moveAccount(acc, direction) {
+      if (!acc || this.reorderingAccounts) return;
+      const isPinned = Boolean(acc.pinned);
+      const group = [...(isPinned ? this.pinnedAccounts : this.unpinnedAccounts)];
+      const idx = group.findIndex((a) => a.id === acc.id);
+      const nextIdx = idx + direction;
+      if (idx === -1 || nextIdx < 0 || nextIdx >= group.length) return;
+
+      const [moved] = group.splice(idx, 1);
+      group.splice(nextIdx, 0, moved);
+
+      const nextAccounts = isPinned
+        ? [...group, ...this.unpinnedAccounts]
+        : [...this.pinnedAccounts, ...group];
+
+      await this.persistAccountOrder(nextAccounts);
+    },
+
+    async persistAccountOrder(nextAccounts) {
+      const previous = [...this.accounts];
+      const orderedIds = nextAccounts.map((a) => a.id);
+      this.accounts = nextAccounts;
+      this.reorderingAccounts = true;
+      try {
+        const data = await this.apiFetch('/api/accounts/reorder', {
+          method: 'PUT',
+          body: JSON.stringify({ orderedIds }),
+        });
+        if (Array.isArray(data.accounts)) {
+          this.accounts = data.accounts;
+        }
+      } catch (err) {
+        this.accounts = previous;
+        this.pushToast(err.message, 'error');
+      } finally {
+        this.reorderingAccounts = false;
       }
     },
 
