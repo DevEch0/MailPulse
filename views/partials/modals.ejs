@@ -4,7 +4,6 @@
   x-cloak
   x-transition.opacity.duration.150ms
   class="fixed inset-0 z-[70] flex items-end justify-center bg-black/78 p-0 backdrop-blur-sm sm:items-center sm:p-4"
-  @keydown.escape.window="closeAccountModal()"
   role="dialog"
   aria-modal="true"
   :aria-label="accountForm.mode === 'edit' ? 'Edit email account' : 'Add Gmail account'"
@@ -299,12 +298,13 @@
   x-show="confirmDelete.open"
   x-cloak
   x-transition.opacity.duration.150ms
-  class="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+  class="fixed inset-0 z-[80] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
   role="alertdialog"
   aria-modal="true"
   aria-label="Confirm account removal"
 >
-  <div class="glass-panel w-full max-w-sm rounded-2xl p-6">
+  <div class="fixed inset-0" @click="confirmDelete.open = false"></div>
+  <div class="glass-panel relative z-10 w-full max-w-sm rounded-2xl p-6">
     <h3 class="font-display text-lg font-semibold text-slate-50">Remove account?</h3>
     <p class="mt-2 text-sm leading-relaxed text-slate-400">
       This removes <span class="font-medium text-slate-200" x-text="confirmDelete.email"></span> and its cached messages from MailPulse. Your actual Gmail mailbox is untouched.

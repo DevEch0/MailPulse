@@ -127,6 +127,9 @@ window.mailPulseApp = function mailPulseApp() {
     },
 
     init() {
+      if (this._initialized) return;
+      this._initialized = true;
+
       // Keyboard shortcuts: / focuses search, r refreshes, Esc closes overlays
       window.addEventListener('keydown', (e) => {
         if (!this.authenticated) return;

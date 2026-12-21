@@ -2,7 +2,7 @@
 
 <div x-data="mailPulseApp()" x-init="init()" class="relative z-10 min-h-[100dvh]">
   <!-- Live Toast Notifications (anchored safely away from desktop header and mobile bottom navbar) -->
-  <div class="pointer-events-none fixed right-4 bottom-[76px] z-[80] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 lg:bottom-5" aria-live="polite">
+  <div class="pointer-events-none fixed right-4 bottom-[76px] z-[90] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 lg:bottom-5" aria-live="polite">
     <template x-for="toast in toasts" :key="toast.id">
       <div
         x-transition.opacity.duration.180ms
