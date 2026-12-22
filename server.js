@@ -2053,12 +2053,48 @@ async function startServer() {
   }
 
   async function getDbInfo() {
-    const [storageStats, inboxCount, spamCount, trashCount] = await Promise.all([
+    const [storageStats, inboxCount, spamCount, trashCount, rawAccounts] = await Promise.all([
       col.getCacheStorageStats(DB_STORAGE_LIMIT_BYTES),
       col.countDocuments({ type: 'message', folder: { $in: ['inbox', null] } }),
       col.countDocuments({ type: 'message', folder: 'spam' }),
       col.countDocuments({ type: 'message', folder: 'trash' }),
+      col.find(
+        { type: 'account' },
+        { projection: { id: 1, email: 1, label: 1, color: 1, deleted: 1, pinned: 1, pinnedAt: 1, sortOrder: 1, createdAt: 1 } },
+      ),
     ]);
+
+    const perAccount = await Promise.all(
+      rawAccounts.map(async (acc) => {
+        const cachedMailCount = await col.countDocuments({ type: 'message', accountId: acc.id });
+        return {
+          id: acc.id,
+          email: acc.email,
+          label: acc.label || acc.email.split('@')[0],
+          color: acc.color || '#22d3ee',
+          deleted: Boolean(acc.deleted),
+          pinned: Boolean(acc.pinned),
+          pinnedAt: acc.pinnedAt || null,
+          sortOrder: acc.sortOrder ?? null,
+          createdAt: acc.createdAt || null,
+          cachedMailCount,
+        };
+      }),
+    );
+
+    const activeCounts = sortAccountsForDisplay(perAccount.filter((a) => !a.deleted));
+    const deletedWithCache = perAccount
+      .filter((a) => a.deleted && a.cachedMailCount > 0)
+      .sort((a, b) => b.cachedMailCount - a.cachedMailCount);
+    const accountCacheCounts = [...activeCounts, ...deletedWithCache].map((a) => ({
+      id: a.id,
+      email: a.email,
+      label: a.label,
+      color: a.color,
+      deleted: a.deleted,
+      cachedMailCount: a.cachedMailCount,
+    }));
+
     return {
       mode: db.mode,
       collectionName: db.collectionName,
@@ -2069,6 +2105,7 @@ async function startServer() {
       usedBytes: storageStats.usedBytes,
       dbStorageBytes: storageStats.dbStorageBytes,
       totalBytes: storageStats.totalBytes,
+      accountCacheCounts,
     };
   }
 
@@ -2121,10 +2158,34 @@ async function startServer() {
     res.json({ ok: true, dbInfo });
   });
 
-  app.post('/api/db/cache/request-otp', requireAuth, async (_req, res) => {
-    const cachedMailCount = await col.countDocuments({ type: 'message' });
+  app.post('/api/db/cache/request-otp', requireAuth, async (req, res) => {
+    const rawAccountId = req.body?.accountId ? String(req.body.accountId).trim() : '';
+    const isSpecific = Boolean(rawAccountId && rawAccountId.toLowerCase() !== 'all');
+    let targetAccountId = null;
+    let targetEmail = null;
+
+    if (isSpecific) {
+      const targetAccount = await col.findOne(
+        { _id: `account:${rawAccountId}`, type: 'account' },
+        { projection: { id: 1, email: 1 } },
+      );
+      if (!targetAccount) {
+        return res.status(404).json({ error: 'Selected email account was not found.' });
+      }
+      targetAccountId = targetAccount.id;
+      targetEmail = targetAccount.email;
+    }
+
+    const messageFilter = targetAccountId
+      ? { type: 'message', accountId: targetAccountId }
+      : { type: 'message' };
+    const cachedMailCount = await col.countDocuments(messageFilter);
     if (cachedMailCount === 0) {
-      return res.status(400).json({ error: 'There are no cached emails in the database to clear.' });
+      return res.status(400).json({
+        error: targetAccountId
+          ? `There are no cached emails for ${targetEmail} to clear.`
+          : 'There are no cached emails in the database to clear.',
+      });
     }
 
     const otp = String(crypto.randomInt(1000, 10000));
@@ -2135,6 +2196,8 @@ async function startServer() {
         $set: {
           type: 'otp',
           purpose: 'clear_cache',
+          targetAccountId,
+          targetEmail,
           otpHash: hashToken(otp),
           attempts: 0,
           expiresAt,
@@ -2150,6 +2213,8 @@ async function startServer() {
       otp,
       expiresInSec: Math.round(CACHE_OTP_TTL_MS / 1000),
       cachedMailCount,
+      targetAccountId,
+      targetEmail,
     });
   });
 
@@ -2175,33 +2240,70 @@ async function startServer() {
       return res.status(429).json({ error: 'Too many invalid attempts. Please request a new OTP.' });
     }
 
+    const targetAccountId = otpDoc.targetAccountId ? String(otpDoc.targetAccountId) : null;
+    const targetEmail = otpDoc.targetEmail ? String(otpDoc.targetEmail) : null;
+    const rawRequestedId = req.body?.accountId ? String(req.body.accountId).trim() : '';
+    const requestedAccountId = rawRequestedId && rawRequestedId.toLowerCase() !== 'all' ? rawRequestedId : null;
+    if (requestedAccountId !== targetAccountId) {
+      return res.status(400).json({ error: 'Selected account changed. Please request a new 4-digit OTP.' });
+    }
+
     if (!safeEqualText(hashToken(otp), String(otpDoc.otpHash || ''))) {
       await col.updateOne({ _id: CACHE_OTP_ID }, { $set: { attempts: attempts + 1 } });
       return res.status(400).json({ error: 'Invalid OTP code. Check the 4-digit code shown in the notification.' });
     }
 
     await col.deleteOne({ _id: CACHE_OTP_ID });
-    const deleteResult = await col.deleteMany({ type: 'message' });
 
-    const allAccounts = await col.find({ type: 'account' }, { projection: { id: 1 } });
+    const deleteFilter = targetAccountId
+      ? { type: 'message', accountId: targetAccountId }
+      : { type: 'message' };
+    const deleteResult = await col.deleteMany(deleteFilter);
+
     const nowIso = new Date().toISOString();
-    await Promise.all(
-      allAccounts.map((acc) => col.updateOne(
-        { _id: `account:${acc.id}` },
+    if (targetAccountId) {
+      await col.updateOne(
+        { _id: `account:${targetAccountId}` },
         {
           $set: {
             totalMessages: 0,
             spamTotalMessages: 0,
             trashTotalMessages: 0,
             lastSyncedAt: null,
+            lastSpamSyncedAt: null,
+            lastTrashSyncedAt: null,
             updatedAt: nowIso,
           },
         },
-      )),
-    );
+      );
+      for (const key of Array.from(lastSyncAttemptAt.keys())) {
+        if (key.startsWith(`${targetAccountId}:`)) lastSyncAttemptAt.delete(key);
+      }
+      for (const key of Array.from(lastLiveSearchAt.keys())) {
+        if (key.startsWith(`${targetAccountId}:`)) lastLiveSearchAt.delete(key);
+      }
+    } else {
+      const allAccounts = await col.find({ type: 'account' }, { projection: { id: 1 } });
+      await Promise.all(
+        allAccounts.map((acc) => col.updateOne(
+          { _id: `account:${acc.id}` },
+          {
+            $set: {
+              totalMessages: 0,
+              spamTotalMessages: 0,
+              trashTotalMessages: 0,
+              lastSyncedAt: null,
+              lastSpamSyncedAt: null,
+              lastTrashSyncedAt: null,
+              updatedAt: nowIso,
+            },
+          },
+        )),
+      );
+      lastSyncAttemptAt.clear();
+      lastLiveSearchAt.clear();
+    }
 
-    lastSyncAttemptAt.clear();
-    lastLiveSearchAt.clear();
     invalidateDataCaches();
 
     const [accounts, dbInfo] = await Promise.all([
@@ -2210,9 +2312,21 @@ async function startServer() {
     ]);
 
     const deletedCount = Number(deleteResult?.deletedCount || 0);
-    io.to('admin').emit('cache:cleared', { deletedCount, accounts });
+    io.to('admin').emit('cache:cleared', {
+      deletedCount,
+      accountId: targetAccountId,
+      email: targetEmail,
+      accounts,
+    });
 
-    res.json({ ok: true, deletedCount, accounts, dbInfo });
+    res.json({
+      ok: true,
+      deletedCount,
+      accountId: targetAccountId,
+      email: targetEmail,
+      accounts,
+      dbInfo,
+    });
   });
 
   // Custom 404 handler (JSON for API routes, glassy pixel-cat page for browser routes)

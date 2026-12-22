@@ -209,10 +209,15 @@ window.mailPulseApp = function mailPulseApp() {
       usedBytes: 0,
       dbStorageBytes: 0,
       totalBytes: 512 * 1024 * 1024,
+      accountCacheCounts: [],
     },
 
     cacheClear: {
       open: false,
+      dropdownOpen: false,
+      targetAccountId: 'all',
+      targetLabel: 'All Accounts',
+      targetCount: 0,
       requesting: false,
       clearing: false,
       otpInput: '',
@@ -332,6 +337,38 @@ window.mailPulseApp = function mailPulseApp() {
       const pct = (used / total) * 100;
       if (pct < 0.1) return '<0.1%';
       return `${pct.toFixed(1)}%`;
+    },
+
+    get cacheClearTargetOptions() {
+      const list = [
+        {
+          id: 'all',
+          label: 'All Accounts',
+          email: '',
+          color: null,
+          deleted: false,
+          count: Number(this.dbInfo.cachedMailCount || 0),
+        },
+      ];
+      const rows = Array.isArray(this.dbInfo.accountCacheCounts) ? this.dbInfo.accountCacheCounts : [];
+      for (const acc of rows) {
+        if (!acc || !acc.id) continue;
+        list.push({
+          id: acc.id,
+          label: acc.email || acc.label || acc.id,
+          email: acc.email || '',
+          color: acc.color || '#22d3ee',
+          deleted: Boolean(acc.deleted),
+          count: Number(acc.cachedMailCount || 0),
+        });
+      }
+      return list;
+    },
+
+    get selectedCacheClearTarget() {
+      const options = this.cacheClearTargetOptions;
+      const targetId = this.cacheClear.targetAccountId || 'all';
+      return options.find((opt) => opt.id === targetId) || options[0];
     },
 
     get topToasts() {
@@ -739,15 +776,7 @@ window.mailPulseApp = function mailPulseApp() {
       });
       socket.on('cache:cleared', (data) => {
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
-        this.messages = [];
-        this.searchResults = [];
-        this._folderSynced = {};
-        this.oldestUid = null;
-        this.hasMoreHistory = false;
-        this.historyCacheExhausted = false;
-        this.noMoreServerHistory = false;
-        this.loadingServerHistory = false;
-        this.closeReader();
+        this.applyCacheClearedState(data.accountId || null);
         this.loadStats();
         if (this.settingsModalOpen) {
           this.loadDbInfo();
@@ -1936,12 +1965,55 @@ window.mailPulseApp = function mailPulseApp() {
       }
     },
 
+    applyCacheClearedState(clearedAccountId = null) {
+      if (!clearedAccountId) {
+        this.messages = [];
+        this.searchResults = [];
+        this._folderSynced = {};
+        this.oldestUid = null;
+        this.hasMoreHistory = false;
+        this.historyCacheExhausted = false;
+        this.noMoreServerHistory = false;
+        this.loadingServerHistory = false;
+        this.closeReader();
+        return;
+      }
+
+      this.messages = this.messages.filter((m) => m.accountId !== clearedAccountId);
+      this.searchResults = this.searchResults.filter((m) => m.accountId !== clearedAccountId);
+      for (const key of Object.keys(this._folderSynced)) {
+        if (key.startsWith(`${clearedAccountId}:`) || key.startsWith('all:')) {
+          delete this._folderSynced[key];
+        }
+      }
+      if (this.activeView === 'account' && this.activeAccountId === clearedAccountId) {
+        this.oldestUid = null;
+        this.hasMoreHistory = false;
+        this.historyCacheExhausted = false;
+        this.noMoreServerHistory = false;
+        this.loadingServerHistory = false;
+      }
+      if (this.selectedMessage && this.selectedMessage.accountId === clearedAccountId) {
+        this.closeReader();
+      }
+    },
+
+    selectCacheClearTarget(targetId) {
+      this.cacheClear.targetAccountId = targetId || 'all';
+      this.cacheClear.dropdownOpen = false;
+      this.cacheClear.error = '';
+    },
+
     async loadDbInfo() {
       this.dbInfo.loading = true;
       try {
         const data = await this.apiFetch('/api/db/info');
         if (data && data.dbInfo) {
           this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
+          const validIds = new Set(['all', ...(data.dbInfo.accountCacheCounts || []).map((a) => a.id)]);
+          if (!validIds.has(this.cacheClear.targetAccountId)) {
+            this.cacheClear.targetAccountId = 'all';
+          }
         } else {
           this.dbInfo.loading = false;
         }
@@ -1952,14 +2024,28 @@ window.mailPulseApp = function mailPulseApp() {
 
     async requestClearCacheOtp() {
       if (this.cacheClear.requesting) return;
+      const target = this.selectedCacheClearTarget;
+      const isSpecific = target && target.id !== 'all';
+      this.cacheClear.dropdownOpen = false;
       this.cacheClear.requesting = true;
       this.cacheClear.error = '';
       try {
-        const data = await this.apiFetch('/api/db/cache/request-otp', { method: 'POST' });
+        const data = await this.apiFetch('/api/db/cache/request-otp', {
+          method: 'POST',
+          body: JSON.stringify({ accountId: isSpecific ? target.id : null }),
+        });
         this.cacheClear.otpInput = '';
         this.cacheClear.error = '';
+        this.cacheClear.targetAccountId = data.targetAccountId || 'all';
+        this.cacheClear.targetLabel = data.targetEmail || 'All Accounts';
+        this.cacheClear.targetCount = Number(data.cachedMailCount || 0);
         this.cacheClear.open = true;
-        this.pushToast(`Cache clear OTP: ${data.otp} (valid for 2m)`, 'info', 15000);
+        this.pushToast(
+          `Cache clear OTP (${this.cacheClear.targetLabel}): ${data.otp} (valid for 2m)`,
+          'info',
+          15000,
+          'top',
+        );
         this.$nextTick(() => {
           if (this.$refs.clearCacheOtpInput) this.$refs.clearCacheOtpInput.focus();
         });
@@ -1984,28 +2070,30 @@ window.mailPulseApp = function mailPulseApp() {
         this.cacheClear.error = 'Please enter the 4-digit OTP code.';
         return;
       }
+      const targetId = this.cacheClear.targetAccountId && this.cacheClear.targetAccountId !== 'all'
+        ? this.cacheClear.targetAccountId
+        : null;
       this.cacheClear.clearing = true;
       this.cacheClear.error = '';
       try {
         const data = await this.apiFetch('/api/db/cache/clear', {
           method: 'POST',
-          body: JSON.stringify({ otp }),
+          body: JSON.stringify({ otp, accountId: targetId }),
         });
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
-        if (data.dbInfo) this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
-        this.messages = [];
-        this.searchResults = [];
-        this._folderSynced = {};
-        this.oldestUid = null;
-        this.hasMoreHistory = false;
-        this.historyCacheExhausted = false;
-        this.noMoreServerHistory = false;
-        this.loadingServerHistory = false;
-        this.closeReader();
+        if (data.dbInfo) {
+          this.dbInfo = { ...this.dbInfo, ...data.dbInfo, loading: false };
+          const validIds = new Set(['all', ...(data.dbInfo.accountCacheCounts || []).map((a) => a.id)]);
+          if (!validIds.has(this.cacheClear.targetAccountId)) {
+            this.cacheClear.targetAccountId = 'all';
+          }
+        }
+        this.applyCacheClearedState(data.accountId || null);
         this.cacheClear.open = false;
         this.cacheClear.otpInput = '';
         this.loadStats();
-        this.pushToast(`Cleared ${data.deletedCount || 0} cached email(s) from database.`, 'success');
+        const scopeText = data.email ? ` for ${data.email}` : ' from database';
+        this.pushToast(`Cleared ${data.deletedCount || 0} cached email(s)${scopeText}.`, 'success');
       } catch (err) {
         this.cacheClear.error = err.message;
       } finally {

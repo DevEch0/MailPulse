@@ -322,20 +322,122 @@
           </div>
         </div>
 
+        <!-- Cache Clear Target Dropdown (All Accounts or Specific Account + Count) -->
+        <div class="relative mt-3" @click.outside="cacheClear.dropdownOpen = false">
+          <label class="mb-1.5 block text-xs font-medium text-slate-300">Clear cache scope</label>
+          <button
+            type="button"
+            @click="cacheClear.dropdownOpen = !cacheClear.dropdownOpen"
+            :aria-expanded="cacheClear.dropdownOpen.toString()"
+            aria-haspopup="listbox"
+            data-testid="cache-scope-dropdown-btn"
+            class="glass-input flex min-h-[42px] w-full items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-left text-xs transition-colors hover:border-cyan-400/40"
+          >
+            <span class="flex min-w-0 items-center gap-2">
+              <span
+                x-show="selectedCacheClearTarget.color"
+                class="h-2.5 w-2.5 shrink-0 rounded-full"
+                :style="`background-color: ${selectedCacheClearTarget.color}`"
+              ></span>
+              <svg
+                x-show="!selectedCacheClearTarget.color"
+                class="h-3.5 w-3.5 shrink-0 text-cyan-300"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+              </svg>
+              <span class="truncate font-medium text-slate-100" x-text="selectedCacheClearTarget.label"></span>
+              <span x-show="selectedCacheClearTarget.deleted" x-cloak class="shrink-0 text-[10px] text-rose-300">(deleted)</span>
+            </span>
+            <span class="flex shrink-0 items-center gap-2">
+              <span
+                class="rounded-md bg-white/[0.08] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-cyan-200"
+                x-text="dbInfo.loading ? '…' : selectedCacheClearTarget.count"
+              ></span>
+              <svg
+                class="h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150"
+                :class="cacheClear.dropdownOpen ? 'rotate-180 text-cyan-300' : ''"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
+              </svg>
+            </span>
+          </button>
+
+          <div
+            x-show="cacheClear.dropdownOpen"
+            x-cloak
+            x-transition.opacity.duration.120ms
+            role="listbox"
+            aria-label="Choose account cache to clear"
+            data-testid="cache-scope-dropdown-menu"
+            class="custom-scroll absolute left-0 right-0 z-30 mt-1.5 max-h-56 overflow-y-auto rounded-xl border border-white/15 bg-[#0f172a] p-1.5 shadow-2xl ring-1 ring-black/40"
+          >
+            <template x-for="(opt, idx) in cacheClearTargetOptions" :key="opt.id">
+              <div>
+                <div x-show="idx === 1" class="my-1 border-t border-white/10"></div>
+                <button
+                  type="button"
+                  role="option"
+                  :aria-selected="(cacheClear.targetAccountId === opt.id).toString()"
+                  @click="selectCacheClearTarget(opt.id)"
+                  class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors"
+                  :class="cacheClear.targetAccountId === opt.id ? 'bg-cyan-400/15 text-cyan-100' : 'text-slate-200 hover:bg-white/[0.08]'"
+                >
+                  <span class="flex min-w-0 items-center gap-2">
+                    <span
+                      x-show="opt.color"
+                      class="h-2 w-2 shrink-0 rounded-full"
+                      :style="`background-color: ${opt.color}`"
+                    ></span>
+                    <svg
+                      x-show="!opt.color"
+                      class="h-3.5 w-3.5 shrink-0 text-cyan-300"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      viewBox="0 0 24 24"
+                      aria-hidden="true"
+                    >
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 5.625c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
+                    </svg>
+                    <span class="truncate" :class="opt.id === 'all' ? 'font-semibold' : 'font-medium'" x-text="opt.label"></span>
+                    <span x-show="opt.deleted" x-cloak class="shrink-0 text-[10px] text-rose-300">(deleted)</span>
+                  </span>
+                  <span
+                    class="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                    :class="opt.count > 0 ? 'bg-white/[0.08] text-slate-200' : 'text-slate-500'"
+                    x-text="opt.count"
+                  ></span>
+                </button>
+              </div>
+            </template>
+          </div>
+        </div>
+
         <button
           type="button"
           @click="requestClearCacheOtp()"
-          :disabled="cacheClear.requesting || dbInfo.loading || dbInfo.cachedMailCount === 0"
+          :disabled="cacheClear.requesting || dbInfo.loading || selectedCacheClearTarget.count === 0"
+          data-testid="clear-cache-trigger-btn"
           class="mt-3 inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-rose-400/30 bg-rose-500/12 px-4 py-2 text-sm font-medium text-rose-200 transition-colors hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <svg x-show="cacheClear.requesting" x-cloak class="h-4 w-4 animate-spin text-rose-200" fill="none" viewBox="0 0 24 24" aria-hidden="true">
             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3"></circle>
             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v3a5 5 0 0 0-5 5H4z"></path>
           </svg>
-          <span x-text="cacheClear.requesting ? 'Generating OTP…' : 'Clear Cached Mails'">Clear Cached Mails</span>
+          <span x-text="cacheClear.requesting ? 'Generating OTP…' : (selectedCacheClearTarget.id === 'all' ? `Clear All Cached Mails (${selectedCacheClearTarget.count})` : `Clear Selected Cache (${selectedCacheClearTarget.count})`)">Clear Cached Mails</span>
         </button>
         <p class="mt-1.5 text-[11px] text-slate-400">
-          Deletes only cached emails from the database using a 4-digit OTP sent via notification. Your actual Gmail mailboxes stay untouched.
+          Deletes only cached emails from the database for the selected scope using a 4-digit OTP sent via notification. Your actual Gmail mailboxes stay untouched.
         </p>
       </div>
 
@@ -556,7 +658,11 @@
   <div class="glass-panel relative z-10 w-full max-w-sm rounded-2xl p-6">
     <h3 class="font-display text-lg font-semibold text-slate-50">Clear cached emails?</h3>
     <p class="mt-2 text-sm leading-relaxed text-slate-400">
-      Enter the 4-digit OTP shown in the notification toast to delete all <span class="font-mono font-medium text-slate-200" x-text="dbInfo.cachedMailCount"></span> cached email(s) from the database. Actual Gmail emails are untouched.
+      Enter the 4-digit OTP shown in the notification toast to delete
+      <span class="font-mono font-medium text-slate-200" x-text="cacheClear.targetCount"></span>
+      cached email(s)
+      <span x-text="cacheClear.targetAccountId === 'all' ? 'from all accounts' : 'for ' + cacheClear.targetLabel" class="font-medium text-slate-200"></span>.
+      Actual Gmail emails are untouched.
     </p>
 
     <form @submit.prevent="executeClearCache()" class="mt-4 space-y-3">
