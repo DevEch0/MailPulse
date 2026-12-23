@@ -660,7 +660,7 @@ async function startServer() {
       const cursor = getFolderCursorFields(account, safeFolder);
       const { dbFilter: existingFilter } = buildFolderDbFilter(account.id, safeFolder === 'inbox' ? 'all' : safeFolder);
       const existingEntries = await col.find(existingFilter, {
-        projection: { uid: 1, mailboxPath: 1 },
+        projection: { uid: 1, mailboxPath: 1, messageId: 1 },
       });
 
       const result = await syncCatchUpFromImap(account, {
@@ -711,16 +711,26 @@ async function startServer() {
 
       invalidateDataCaches();
       const accounts = await getAccountsWithCounts(true);
+      const singleAccMap = new Map([
+        [account.id, { id: account.id, email: account.email, label: account.label, color: account.color }],
+      ]);
+      const syncedSummaries = Array.isArray(result.messages)
+        ? result.messages
+            .map((m) => sanitizeMessageSummary(m, singleAccMap))
+            .sort((a, b) => (Number(b.timestamp || 0) - Number(a.timestamp || 0)) || (Number(b.uid || 0) - Number(a.uid || 0)))
+        : [];
       io.to('admin').emit('sync:complete', {
         accountId: account.id,
         email: account.email,
         folder: safeFolder,
         newCount,
         remainingNewCount,
+        skippedCachedCount: Number(result.skippedCachedCount || 0),
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
         lastSyncedAt: nowIso,
         accounts,
+        messages: syncedSummaries,
       });
 
       return {
@@ -728,6 +738,7 @@ async function startServer() {
         folder: safeFolder,
         newCount,
         remainingNewCount,
+        skippedCachedCount: Number(result.skippedCachedCount || 0),
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
       };
@@ -1735,34 +1746,131 @@ async function startServer() {
     }
   });
 
-  // --- All Mails (Indexed per-account latest 3 query, skips body/HTML!) ---
-  app.get('/api/mails/all', requireAuth, async (req, res) => {
-    const perAccount = Math.min(Math.max(Number(req.query.perAccount) || 3, 1), 10);
-    const filter = String(req.query.filter || 'all');
-
-    const accounts = await getAccountsWithCounts();
+  async function queryAllMailsPage({
+    accounts,
+    filter = 'all',
+    limit = 20,
+    beforeTimestamp = null,
+    beforeId = null,
+  }) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const activeIds = accounts.map((acc) => acc.id);
     const accountMap = new Map(
       accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
     );
+    const { dbFilter, folder } = buildFolderDbFilter(null, filter);
 
-    const perAccountLists = await Promise.all(
-      accounts.map((acc) => {
-        const { dbFilter } = buildFolderDbFilter(acc.id, filter);
-        return col.find(dbFilter, {
-          sort: { timestamp: -1 },
-          limit: perAccount,
-          projection: MESSAGE_SUMMARY_PROJECTION,
-        });
-      }),
-    );
+    if (activeIds.length === 0) {
+      return {
+        messages: [],
+        folder,
+        limit: safeLimit,
+        oldestTimestamp: null,
+        oldestId: null,
+        hasMoreCached: false,
+        cacheExhausted: true,
+        hasMoreOnServer: false,
+        hasMore: false,
+      };
+    }
 
-    const merged = mergeLatestPerAccount(perAccountLists.flat(), perAccount);
+    dbFilter.accountId = { $in: activeIds };
+    const hasValidTs = beforeTimestamp !== null && beforeTimestamp !== undefined && beforeTimestamp !== '' && Number.isFinite(Number(beforeTimestamp));
+    const safeBeforeId = typeof beforeId === 'string' && beforeId.trim() ? beforeId.trim() : null;
+    if (hasValidTs) {
+      const tsNum = Number(beforeTimestamp);
+      if (safeBeforeId) {
+        dbFilter.$or = [
+          { timestamp: { $lt: tsNum } },
+          { timestamp: tsNum, _id: { $lt: safeBeforeId } },
+        ];
+      } else {
+        dbFilter.timestamp = { $lt: tsNum };
+      }
+    }
+
+    const rows = await col.find(dbFilter, {
+      sort: { timestamp: -1, _id: -1 },
+      limit: safeLimit + 1,
+      projection: MESSAGE_SUMMARY_PROJECTION,
+    });
+    const hasMoreCached = rows.length > safeLimit;
+    const items = rows.slice(0, safeLimit);
+    const lastItem = items.length > 0 ? items[items.length - 1] : null;
+    const oldestTimestamp = lastItem ? Number(lastItem.timestamp || 0) : (hasValidTs ? Number(beforeTimestamp) : null);
+    const oldestId = lastItem ? String(lastItem._id) : safeBeforeId;
+    const hasMoreOnServer = folder === 'inbox'
+      ? accounts.some((acc) => Number(acc.totalMessages || 0) > Number(acc.indexedCount || 0))
+      : false;
+
+    return {
+      messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
+      folder,
+      limit: safeLimit,
+      oldestTimestamp,
+      oldestId,
+      hasMoreCached,
+      cacheExhausted: !hasMoreCached,
+      hasMoreOnServer,
+      hasMore: hasMoreCached || hasMoreOnServer,
+    };
+  }
+
+  // --- All Mails (Unified cached feed across active accounts with cursor pagination) ---
+  app.get('/api/mails/all', requireAuth, async (req, res) => {
+    const filter = String(req.query.filter || 'all');
+    const mode = String(req.query.mode || '');
+    const accounts = await getAccountsWithCounts();
+
+    if (mode === 'perAccount') {
+      const perAccount = Math.min(Math.max(Number(req.query.perAccount) || 3, 1), 10);
+      const accountMap = new Map(
+        accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
+      );
+      const perAccountLists = await Promise.all(
+        accounts.map((acc) => {
+          const { dbFilter } = buildFolderDbFilter(acc.id, filter);
+          return col.find(dbFilter, {
+            sort: { timestamp: -1 },
+            limit: perAccount,
+            projection: MESSAGE_SUMMARY_PROJECTION,
+          });
+        }),
+      );
+      const merged = mergeLatestPerAccount(perAccountLists.flat(), perAccount);
+      return res.json({
+        messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
+        accounts,
+        perAccount,
+        folder: resolveFolderFilter(filter).folder,
+        oldestTimestamp: merged.length > 0 ? Number(merged[merged.length - 1].timestamp || 0) : null,
+        oldestId: merged.length > 0 ? String(merged[merged.length - 1]._id) : null,
+        hasMoreCached: false,
+        cacheExhausted: true,
+        hasMoreOnServer: false,
+        hasMore: false,
+      });
+    }
+
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
+    const beforeTimestamp = req.query.beforeTimestamp !== undefined && req.query.beforeTimestamp !== ''
+      ? Number(req.query.beforeTimestamp)
+      : null;
+    const beforeId = req.query.beforeId !== undefined && req.query.beforeId !== ''
+      ? String(req.query.beforeId)
+      : null;
+
+    const page = await queryAllMailsPage({
+      accounts,
+      filter,
+      limit,
+      beforeTimestamp,
+      beforeId,
+    });
 
     res.json({
-      messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
+      ...page,
       accounts,
-      perAccount,
-      folder: resolveFolderFilter(filter).folder,
     });
   });
 
@@ -1838,19 +1946,11 @@ async function startServer() {
     }
 
     const accounts = await getAccountsWithCounts(true);
-    const accountMap = new Map(
-      accounts.map((acc) => [acc.id, { id: acc.id, email: acc.email, label: acc.label, color: acc.color }]),
-    );
-    const perAccountLists = await Promise.all(
-      accounts.map((acc) => {
-        const { dbFilter } = buildFolderDbFilter(acc.id, folder === 'inbox' ? 'all' : folder);
-        return col.find(
-          dbFilter,
-          { sort: { timestamp: -1 }, limit: 3, projection: MESSAGE_SUMMARY_PROJECTION },
-        );
-      }),
-    );
-    const merged = mergeLatestPerAccount(perAccountLists.flat(), 3);
+    const page = await queryAllMailsPage({
+      accounts,
+      filter: folder === 'inbox' ? 'all' : folder,
+      limit: 20,
+    });
 
     if (run.cancelled) {
       io.to('admin').emit('sync:cancelled', {
@@ -1868,7 +1968,13 @@ async function startServer() {
       folder,
       results,
       accounts,
-      messages: merged.map((m) => sanitizeMessageSummary(m, accountMap)),
+      messages: page.messages,
+      oldestTimestamp: page.oldestTimestamp,
+      oldestId: page.oldestId,
+      hasMoreCached: page.hasMoreCached,
+      cacheExhausted: page.cacheExhausted,
+      hasMoreOnServer: page.hasMoreOnServer,
+      hasMore: page.hasMore,
     });
   });
 

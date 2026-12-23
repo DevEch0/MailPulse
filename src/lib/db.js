@@ -40,15 +40,42 @@ function projectDoc(doc, projection) {
   return out;
 }
 
+function compareRangeValues(val, target) {
+  if (typeof val === 'string' && typeof target === 'string') {
+    return val < target ? -1 : (val > target ? 1 : 0);
+  }
+  const nVal = Number(val);
+  const nTarget = Number(target);
+  if (Number.isNaN(nVal) || Number.isNaN(nTarget)) return null;
+  return nVal < nTarget ? -1 : (nVal > nTarget ? 1 : 0);
+}
+
 function matchesFilter(doc, filter) {
   if (!filter || typeof filter !== 'object') return true;
   for (const [key, condition] of Object.entries(filter)) {
+    if (key === '$or') {
+      if (!Array.isArray(condition) || condition.length === 0) return false;
+      if (!condition.some((sub) => matchesFilter(doc, sub))) return false;
+      continue;
+    }
     const val = doc[key];
     if (condition !== null && typeof condition === 'object' && !Array.isArray(condition)) {
-      if ('$lt' in condition && !(Number(val) < Number(condition.$lt))) return false;
-      if ('$lte' in condition && !(Number(val) <= Number(condition.$lte))) return false;
-      if ('$gt' in condition && !(Number(val) > Number(condition.$gt))) return false;
-      if ('$gte' in condition && !(Number(val) >= Number(condition.$gte))) return false;
+      if ('$lt' in condition) {
+        const cmp = compareRangeValues(val, condition.$lt);
+        if (cmp === null || !(cmp < 0)) return false;
+      }
+      if ('$lte' in condition) {
+        const cmp = compareRangeValues(val, condition.$lte);
+        if (cmp === null || !(cmp <= 0)) return false;
+      }
+      if ('$gt' in condition) {
+        const cmp = compareRangeValues(val, condition.$gt);
+        if (cmp === null || !(cmp > 0)) return false;
+      }
+      if ('$gte' in condition) {
+        const cmp = compareRangeValues(val, condition.$gte);
+        if (cmp === null || !(cmp >= 0)) return false;
+      }
       if ('$ne' in condition && val === condition.$ne) return false;
       if ('$in' in condition && (!Array.isArray(condition.$in) || !(condition.$in.includes(val) || (val === undefined && condition.$in.includes(null))))) return false;
     } else if (val !== condition) {

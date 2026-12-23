@@ -491,3 +491,69 @@ test('selectCatchUpUids catches all missed emails since cursor and respects per-
     },
   );
 });
+
+test('normalizeMessageIdKey and filterUnsynchronizedCandidates skip already-cached emails', () => {
+  assert.equal(mailUtils.normalizeMessageIdKey('  <ABC@Example.COM>  '), 'abc@example.com');
+  assert.equal(mailUtils.normalizeMessageIdKey('abc@example.com'), 'abc@example.com');
+  assert.equal(mailUtils.normalizeMessageIdKey(null), '');
+
+  const envelopes = [
+    { uid: 501, messageId: '<New-1@gmail.com>' },
+    { uid: 500, messageId: '  <cached-1@gmail.com> ' },
+    { uid: 499, messageId: 'CACHED-2@GMAIL.COM' },
+    { uid: 498, messageId: null },
+  ];
+  const cachedIds = ['cached-1@gmail.com', '<cached-2@gmail.com>'];
+
+  assert.deepEqual(mailUtils.filterUnsynchronizedCandidates(envelopes, cachedIds), {
+    newUids: [501, 498],
+    skippedCachedCount: 2,
+  });
+});
+
+test('mergeSortedMessages deduplicates by _id and keeps newest emails strictly on top', () => {
+  const existing = [
+    { _id: 'm1', uid: 10, timestamp: 1000, seen: false },
+    { _id: 'm2', uid: 11, timestamp: 2000, seen: false },
+  ];
+  const incoming = [
+    { _id: 'm2', uid: 11, timestamp: 2000, seen: true },
+    { _id: 'm3', uid: 12, timestamp: 3000, seen: false },
+    { _id: 'm4', uid: 5, timestamp: 2000, seen: false },
+  ];
+  const merged = mailUtils.mergeSortedMessages(existing, incoming);
+  assert.deepEqual(
+    merged.map((m) => m._id),
+    ['m3', 'm2', 'm4', 'm1'],
+  );
+  assert.equal(merged[1].seen, true);
+});
+
+test('MemorySingleCollection supports $or and string $lt cursor pagination across equal timestamps', async () => {
+  const col = new dbLib.MemorySingleCollection();
+  await col.insertOne({ _id: 'message:a:1', type: 'message', accountId: 'a', folder: 'inbox', timestamp: 5000 });
+  await col.insertOne({ _id: 'message:b:2', type: 'message', accountId: 'b', folder: 'inbox', timestamp: 5000 });
+  await col.insertOne({ _id: 'message:c:3', type: 'message', accountId: 'c', folder: 'inbox', timestamp: 5000 });
+  await col.insertOne({ _id: 'message:d:4', type: 'message', accountId: 'd', folder: 'inbox', timestamp: 4000 });
+
+  const page1 = await col.find(
+    { type: 'message', accountId: { $in: ['a', 'b', 'c', 'd'] } },
+    { sort: { timestamp: -1, _id: -1 }, limit: 2 },
+  );
+  assert.deepEqual(page1.map((d: any) => d._id), ['message:c:3', 'message:b:2']);
+
+  const last = page1[page1.length - 1];
+  const page2 = await col.find(
+    {
+      type: 'message',
+      accountId: { $in: ['a', 'b', 'c', 'd'] },
+      $or: [
+        { timestamp: { $lt: last.timestamp } },
+        { timestamp: last.timestamp, _id: { $lt: last._id } },
+      ],
+    },
+    { sort: { timestamp: -1, _id: -1 }, limit: 2 },
+  );
+  assert.deepEqual(page2.map((d: any) => d._id), ['message:a:1', 'message:d:4']);
+});
+

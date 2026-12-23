@@ -488,6 +488,73 @@ function mergeLatestPerAccount(messages, perAccount = 3) {
   return merged;
 }
 
+/**
+ * @param {any} value
+ * @returns {string}
+ */
+function normalizeMessageIdKey(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return '';
+  return trimmed.replace(/^<+|>+$/g, '').trim();
+}
+
+/**
+ * Filter lightweight IMAP envelope entries against already-cached RFC 822 messageIds
+ * so we only download full message sources for truly unsynchronized emails.
+ *
+ * @param {Array<{ uid: number, messageId?: string | null }>} envelopeEntries
+ * @param {Iterable<string>} existingMessageIds
+ */
+function filterUnsynchronizedCandidates(envelopeEntries, existingMessageIds) {
+  const known = new Set();
+  if (existingMessageIds) {
+    for (const raw of existingMessageIds) {
+      const key = normalizeMessageIdKey(raw);
+      if (key) known.add(key);
+    }
+  }
+  const newUids = [];
+  let skippedCachedCount = 0;
+  for (const entry of Array.isArray(envelopeEntries) ? envelopeEntries : []) {
+    const uid = Number(entry && entry.uid);
+    if (!Number.isFinite(uid)) continue;
+    const key = normalizeMessageIdKey(entry && entry.messageId);
+    if (key && known.has(key)) {
+      skippedCachedCount += 1;
+      continue;
+    }
+    newUids.push(uid);
+  }
+  return { newUids, skippedCachedCount };
+}
+
+/**
+ * Merge two message summary arrays with _id deduplication and strict newest-on-top order.
+ * Incoming items replace existing items with the same _id.
+ *
+ * @param {Array<any>} existing
+ * @param {Array<any>} incoming
+ */
+function mergeSortedMessages(existing, incoming) {
+  const byId = new Map();
+  for (const msg of Array.isArray(existing) ? existing : []) {
+    if (msg && msg._id) byId.set(msg._id, msg);
+  }
+  for (const msg of Array.isArray(incoming) ? incoming : []) {
+    if (msg && msg._id) byId.set(msg._id, msg);
+  }
+  return Array.from(byId.values()).sort((a, b) => {
+    const tsDiff = Number(b.timestamp || 0) - Number(a.timestamp || 0);
+    if (tsDiff !== 0) return tsDiff;
+    const uidDiff = Number(b.uid || 0) - Number(a.uid || 0);
+    if (uidDiff !== 0) return uidDiff;
+    const aid = String(a._id || '');
+    const bid = String(b._id || '');
+    return bid < aid ? -1 : (bid > aid ? 1 : 0);
+  });
+}
+
 function matchesSearchQuery(msg, query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return true;
@@ -593,6 +660,9 @@ module.exports = {
   sanitizeAccountForClient,
   sanitizeMessageSummary,
   mergeLatestPerAccount,
+  normalizeMessageIdKey,
+  filterUnsynchronizedCandidates,
+  mergeSortedMessages,
   matchesSearchQuery,
   paginateHistoryChunk,
   parseCorsOrigins,

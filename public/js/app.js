@@ -118,8 +118,10 @@ window.mailPulseApp = function mailPulseApp() {
       syncCooldownSec: Number(initial.syncCooldownSec || 30),
     },
 
-    // Feed pagination (latest 3 + scroll-down 10 older chunks) & pull-to-refresh
+    // Feed pagination (latest cached + scroll-down 10 older chunks) & pull-to-refresh
     oldestUid: null,
+    oldestTimestamp: null,
+    oldestId: null,
     hasMoreHistory: true,
     historyCacheExhausted: false,
     noMoreServerHistory: false,
@@ -708,13 +710,36 @@ window.mailPulseApp = function mailPulseApp() {
         this.syncProgress = { active: true, current: p.current, total: p.total, email: p.email };
       });
       socket.on('sync:complete', (data) => {
-        this.isSyncing = false;
-        this.syncProgress.active = false;
+        if (!this.syncAllActive) {
+          this.isSyncing = false;
+          this.syncProgress.active = false;
+        }
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         if (data.accountId) {
           this.setAccountFetchFailed(data.accountId, false);
           if (!data.folder || data.folder === 'inbox') {
             this.clearAccountActionsOverride(data.accountId);
+          }
+        }
+        // Stream newly synced emails immediately into the visible feed as each account completes
+        if (
+          !this.searchActive
+          && data.scope !== 'history'
+          && Array.isArray(data.messages)
+          && data.messages.length > 0
+        ) {
+          const eventFolder = data.folder || 'inbox';
+          const matchesView = this.activeView === 'all' || this.activeAccountId === data.accountId;
+          if (matchesView && eventFolder === this.activeFolder) {
+            const incoming = data.messages.filter((m) => this.messageMatchesCurrentFilter(m));
+            if (incoming.length > 0) {
+              this.messages = this.mergeSortedMessages(this.messages, incoming);
+              if (this.activeView === 'all' && !this.oldestTimestamp && this.messages.length > 0) {
+                const tail = this.messages[this.messages.length - 1];
+                this.oldestTimestamp = Number(tail.timestamp || 0);
+                this.oldestId = String(tail._id || '');
+              }
+            }
           }
         }
         this.loadStats();
@@ -725,8 +750,10 @@ window.mailPulseApp = function mailPulseApp() {
         }
       });
       socket.on('sync:error', (data) => {
-        this.isSyncing = false;
-        this.syncProgress.active = false;
+        if (!this.syncAllActive) {
+          this.isSyncing = false;
+          this.syncProgress.active = false;
+        }
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
         if (data.accountId) {
           this.setAccountFetchFailed(data.accountId, true);
@@ -865,22 +892,58 @@ window.mailPulseApp = function mailPulseApp() {
       await this.loadAllMails();
     },
 
+    mergeSortedMessages(existing, incoming) {
+      const byId = new Map();
+      for (const msg of Array.isArray(existing) ? existing : []) {
+        if (msg && msg._id) byId.set(msg._id, msg);
+      }
+      for (const msg of Array.isArray(incoming) ? incoming : []) {
+        if (msg && msg._id) byId.set(msg._id, msg);
+      }
+      return Array.from(byId.values()).sort((a, b) => {
+        const tsDiff = Number(b.timestamp || 0) - Number(a.timestamp || 0);
+        if (tsDiff !== 0) return tsDiff;
+        const uidDiff = Number(b.uid || 0) - Number(a.uid || 0);
+        if (uidDiff !== 0) return uidDiff;
+        const aid = String(a._id || '');
+        const bid = String(b._id || '');
+        return bid < aid ? -1 : (bid > aid ? 1 : 0);
+      });
+    },
+
+    messageMatchesCurrentFilter(msg) {
+      if (!msg) return false;
+      const msgFolder = msg.folder || 'inbox';
+      if (msgFolder !== this.activeFolder) return false;
+      if (this.filterMode === 'unread') return !msg.seen;
+      if (this.filterMode === 'starred') return Boolean(msg.flagged);
+      return true;
+    },
+
     async loadAllMails() {
       this.loadingFeed = true;
       const folder = this.activeFolder;
+      this._lastScrollTop = 0;
       try {
-        const data = await this.apiFetch(`/api/mails/all?perAccount=3&filter=${encodeURIComponent(this.filterMode)}`);
+        const data = await this.apiFetch(`/api/mails/all?limit=20&filter=${encodeURIComponent(this.filterMode)}`);
         this.accounts = Array.isArray(data.accounts) ? data.accounts : [];
         this.messages = Array.isArray(data.messages) ? data.messages : [];
         this.oldestUid = null;
-        this.hasMoreHistory = false;
-        this.historyCacheExhausted = false;
+        this.oldestTimestamp = data.oldestTimestamp ?? null;
+        this.oldestId = data.oldestId ?? null;
+        this.hasMoreHistory = Boolean(data.hasMore);
+        this.historyCacheExhausted = !Boolean(data.hasMoreCached);
         this.noMoreServerHistory = false;
         this.loadingServerHistory = false;
 
         const syncKey = `all:${folder}`;
         const hasStaleAccount = this.accounts.some((acc) => !this.isAccountSyncedRecently(acc, folder));
-        if ((folder === 'spam' || folder === 'trash') && this.accounts.length > 0 && !this._folderSynced[syncKey] && hasStaleAccount) {
+        const shouldAutoSync = this.accounts.length > 0 && !this._folderSynced[syncKey] && hasStaleAccount && (
+          folder === 'spam'
+          || folder === 'trash'
+          || (folder === 'inbox' && this.filterMode === 'all' && this.messages.length === 0)
+        );
+        if (shouldAutoSync) {
           this._folderSynced[syncKey] = true;
           this.loadingFeed = false;
           await this.refreshAllAccounts(true, { manual: false });
@@ -1046,7 +1109,23 @@ window.mailPulseApp = function mailPulseApp() {
           this._folderSynced[`all:${folder}`] = true;
         }
         if (Array.isArray(data.accounts)) this.accounts = data.accounts;
-        if (Array.isArray(data.messages)) this.messages = data.messages;
+        if (Array.isArray(data.messages) && this.activeView === 'all' && !this.searchActive) {
+          const matching = data.messages.filter((m) => this.messageMatchesCurrentFilter(m));
+          const hadDeepScroll = this.messages.length > 20 && Boolean(this.oldestTimestamp);
+          this.messages = hadDeepScroll
+            ? this.mergeSortedMessages(this.messages, matching)
+            : matching;
+          if (!hadDeepScroll) {
+            this.oldestTimestamp = data.oldestTimestamp ?? (this.messages.length > 0 ? Number(this.messages[this.messages.length - 1].timestamp || 0) : null);
+            this.oldestId = data.oldestId ?? (this.messages.length > 0 ? String(this.messages[this.messages.length - 1]._id || '') : null);
+            if (typeof data.hasMoreCached === 'boolean') {
+              this.historyCacheExhausted = !data.hasMoreCached;
+            }
+            if (typeof data.hasMore === 'boolean') {
+              this.hasMoreHistory = data.hasMore;
+            }
+          }
+        }
         if (data.cancelled) {
           this.pushToast('Sync cancelled.', 'info');
         } else {
@@ -1098,7 +1177,7 @@ window.mailPulseApp = function mailPulseApp() {
         return;
       }
       if (
-        this.activeView !== 'account'
+        (this.activeView !== 'account' && this.activeView !== 'all')
         || this.searchActive
         || this.loadingHistory
         || this.historyCacheExhausted
@@ -1195,7 +1274,55 @@ window.mailPulseApp = function mailPulseApp() {
     },
 
     async loadOlderHistory({ fetchFromServer = false } = {}) {
-      if (!this.activeAccountId || this.loadingHistory) return;
+      if (this.loadingHistory) return;
+
+      // All Mails unified view: cursor-paginate cached emails across all active accounts
+      if (this.activeView === 'all') {
+        if (this.historyCacheExhausted) return;
+        this.loadingHistory = true;
+        this.loadingServerHistory = false;
+        this.feedError = '';
+        try {
+          const params = new URLSearchParams({
+            limit: '10',
+            filter: this.filterMode,
+          });
+          if (this.oldestTimestamp !== null && this.oldestTimestamp !== undefined) {
+            params.set('beforeTimestamp', String(this.oldestTimestamp));
+          }
+          if (this.oldestId) {
+            params.set('beforeId', String(this.oldestId));
+          }
+          const data = await this.apiFetch(`/api/mails/all?${params.toString()}`);
+          const incoming = Array.isArray(data.messages) ? data.messages : [];
+          if (incoming.length > 0) {
+            this.messages = this.mergeSortedMessages(this.messages, incoming);
+            this.oldestTimestamp = data.oldestTimestamp ?? this.oldestTimestamp;
+            this.oldestId = data.oldestId ?? this.oldestId;
+          }
+          this.hasMoreHistory = Boolean(data.hasMore);
+          if (typeof data.cacheExhausted === 'boolean') {
+            this.historyCacheExhausted = data.cacheExhausted;
+          } else if (typeof data.hasMoreCached === 'boolean') {
+            this.historyCacheExhausted = !data.hasMoreCached;
+          } else if (incoming.length === 0) {
+            this.historyCacheExhausted = true;
+          }
+          if (incoming.length === 0) {
+            this._historyCooldownUntil = Date.now() + 800;
+          }
+          if (Array.isArray(data.accounts)) this.accounts = data.accounts;
+        } catch (err) {
+          this._historyCooldownUntil = Date.now() + 2500;
+          this.feedError = err.message;
+        } finally {
+          this.loadingHistory = false;
+          this.loadingServerHistory = false;
+        }
+        return;
+      }
+
+      if (!this.activeAccountId) return;
       this.loadingHistory = true;
       this.loadingServerHistory = Boolean(fetchFromServer);
       this.feedError = '';
@@ -1212,9 +1339,7 @@ window.mailPulseApp = function mailPulseApp() {
         });
         const incoming = Array.isArray(data.messages) ? data.messages : [];
         if (incoming.length > 0) {
-          const existingIds = new Set(this.messages.map((m) => m._id));
-          const uniqueOlder = incoming.filter((m) => !existingIds.has(m._id));
-          this.messages = [...this.messages, ...uniqueOlder].sort((a, b) => Number(b.uid) - Number(a.uid));
+          this.messages = this.mergeSortedMessages(this.messages, incoming);
           this.oldestUid = data.oldestUid ?? this.oldestUid;
         }
         this.hasMoreHistory = Boolean(data.hasMore);
@@ -1984,6 +2109,8 @@ window.mailPulseApp = function mailPulseApp() {
         this.searchResults = [];
         this._folderSynced = {};
         this.oldestUid = null;
+        this.oldestTimestamp = null;
+        this.oldestId = null;
         this.hasMoreHistory = false;
         this.historyCacheExhausted = false;
         this.noMoreServerHistory = false;
@@ -2005,6 +2132,10 @@ window.mailPulseApp = function mailPulseApp() {
         this.historyCacheExhausted = false;
         this.noMoreServerHistory = false;
         this.loadingServerHistory = false;
+      } else if (this.activeView === 'all') {
+        const tail = this.messages.length > 0 ? this.messages[this.messages.length - 1] : null;
+        this.oldestTimestamp = tail ? Number(tail.timestamp || 0) : null;
+        this.oldestId = tail ? String(tail._id || '') : null;
       }
       if (this.selectedMessage && this.selectedMessage.accountId === clearedAccountId) {
         this.closeReader();

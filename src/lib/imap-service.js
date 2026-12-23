@@ -13,6 +13,8 @@ const {
   MAX_CATCHUP_FETCH_PER_SYNC,
   computeCatchUpSinceDate,
   selectCatchUpUids,
+  normalizeMessageIdKey,
+  filterUnsynchronizedCandidates,
 } = require('./mail-utils');
 
 const MAX_STORED_TEXT_CHARS = 32000; // ~32 KB per message to protect Atlas M0 512 MB limit
@@ -361,7 +363,13 @@ async function syncCatchUpFromImap(
             .filter(Number.isFinite)
         : [];
 
-      const { targetUids, remainingNewCount, highestServerUid: rawHighest } = selectCatchUpUids(descUids, {
+      const existingMessageIdKeys = Array.isArray(existingEntries)
+        ? existingEntries
+            .map((entry) => normalizeMessageIdKey(entry && entry.messageId))
+            .filter(Boolean)
+        : [];
+
+      let { targetUids, remainingNewCount, highestServerUid: rawHighest } = selectCatchUpUids(descUids, {
         cursorValid,
         lastSyncedUid: numericCursor,
         existingUids: matchingExistingUids,
@@ -369,6 +377,34 @@ async function syncCatchUpFromImap(
         maxFetch,
         hasSinceFilter: Boolean(!cursorValid && sinceDate),
       });
+
+      // When migrating across mailbox UID spaces (e.g. INBOX -> All Mail) or missing a UID cursor,
+      // do a lightweight envelope-only check first so already-cached emails are NOT re-downloaded.
+      let skippedCachedCount = 0;
+      if (!cursorValid && existingMessageIdKeys.length > 0 && descUids.length > 0) {
+        const probePool = sinceDate
+          ? descUids.filter((u) => !matchingExistingUids.includes(u)).slice(0, Math.max(maxFetch * 2, 60))
+          : targetUids;
+
+        if (probePool.length > 0) {
+          const envelopeEntries = [];
+          for await (const envMsg of client.fetch(probePool, { uid: true, envelope: true }, { uid: true })) {
+            envelopeEntries.push({
+              uid: Number(envMsg.uid),
+              messageId: envMsg.envelope && envMsg.envelope.messageId ? envMsg.envelope.messageId : null,
+            });
+          }
+          envelopeEntries.sort((a, b) => b.uid - a.uid);
+          const filtered = filterUnsynchronizedCandidates(envelopeEntries, existingMessageIdKeys);
+          skippedCachedCount = filtered.skippedCachedCount;
+          targetUids = filtered.newUids.slice(0, maxFetch);
+          const probedRemaining = Math.max(0, filtered.newUids.length - targetUids.length);
+          const unprobedCount = sinceDate
+            ? Math.max(0, descUids.filter((u) => !matchingExistingUids.includes(u)).length - probePool.length)
+            : 0;
+          remainingNewCount = probedRemaining + unprobedCount;
+        }
+      }
 
       let highestServerUid = rawHighest;
       if (cursorValid) {
@@ -396,7 +432,7 @@ async function syncCatchUpFromImap(
       }
 
       fetched.sort((a, b) => (b.timestamp - a.timestamp) || (b.uid - a.uid));
-      const knownCountAfter = matchingExistingUids.length + targetUids.length;
+      const knownCountAfter = Math.max(matchingExistingUids.length, existingMessageIdKeys.length) + targetUids.length;
       const hasMoreOnServer = remainingNewCount > 0 || totalMessages > knownCountAfter;
 
       return {
@@ -407,6 +443,7 @@ async function syncCatchUpFromImap(
         highestServerUid,
         hasMoreOnServer,
         remainingNewCount,
+        skippedCachedCount,
         folderNotFound: false,
       };
     } finally {

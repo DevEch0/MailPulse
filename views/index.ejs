@@ -981,9 +981,9 @@
               </template>
             </div>
 
-            <!-- Bottom Scroll-Down History Loader (only in single-account mode once emails exist) -->
+            <!-- Bottom Scroll-Down History Loader (All Mails unified cache + single-account server fetch) -->
             <div
-              x-show="activeView === 'account' && currentAccount && !searchActive && displayedMessages.length > 0"
+              x-show="(activeView === 'all' || (activeView === 'account' && currentAccount)) && !searchActive && displayedMessages.length > 0"
               x-cloak
               class="mt-5"
               data-testid="bottom-history-panel"
@@ -1003,9 +1003,9 @@
                 <span x-text="loadingServerHistory ? 'Fetching older emails from server…' : 'Loading 10 older emails…'"></span>
               </div>
 
-              <!-- Cache exhausted: explicit button to request older emails from server -->
+              <!-- Cache exhausted (single account): explicit button to request older emails from server -->
               <button
-                x-show="!loadingHistory && historyCacheExhausted && !noMoreServerHistory"
+                x-show="activeView === 'account' && !loadingHistory && historyCacheExhausted && !noMoreServerHistory"
                 x-cloak
                 type="button"
                 @click="loadOlderHistory({ fetchFromServer: true })"
@@ -1019,9 +1019,17 @@
                 <span>Load 10 older emails from server</span>
               </button>
 
+              <!-- Cache exhausted (All Mails unified view): quiet message without blasting all accounts -->
+              <p
+                x-show="activeView === 'all' && !loadingHistory && historyCacheExhausted"
+                x-cloak
+                data-testid="all-cache-exhausted-msg"
+                class="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-center text-xs text-slate-400"
+              >All cached emails loaded — open an account to fetch older server history.</p>
+
               <!-- Server confirmed no more older emails -->
               <p
-                x-show="!loadingHistory && noMoreServerHistory"
+                x-show="activeView === 'account' && !loadingHistory && noMoreServerHistory"
                 x-cloak
                 data-testid="no-more-server-msg"
                 class="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-center text-xs text-slate-400"
