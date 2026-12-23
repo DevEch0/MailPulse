@@ -390,3 +390,104 @@ test('hasEmailImages detects image tags with src and ACCOUNT_COLORS has 16 valid
   assert.equal(mailUtils.hasEmailImages('<p><img src="https://example.com/pic.png" alt="Logo"></p>'), true);
   assert.equal(mailUtils.hasEmailImages("<IMG SRC='http://example.com/a.jpg'>"), true);
 });
+
+test('findSpecialFolderPath resolves Gmail All Mail for primary folder with INBOX fallback', () => {
+  const gmailBoxes = [
+    { path: 'INBOX', name: 'INBOX', flags: new Set() },
+    { path: '[Gmail]/Todos', name: 'Todos', specialUse: '\\All', flags: new Set() },
+    { path: '[Gmail]/Spam', name: 'Spam', specialUse: '\\Junk', flags: new Set() },
+    { path: '[Gmail]/Trash', name: 'Trash', specialUse: '\\Trash', flags: new Set() },
+  ];
+  assert.equal(mailUtils.findSpecialFolderPath(gmailBoxes, 'inbox'), '[Gmail]/Todos');
+
+  const namedBoxes = [
+    { path: 'INBOX', name: 'INBOX', flags: new Set() },
+    { path: '[Gmail]/All Mail', name: 'All Mail', flags: new Set() },
+  ];
+  assert.equal(mailUtils.findSpecialFolderPath(namedBoxes, 'inbox'), '[Gmail]/All Mail');
+
+  // Non-Gmail server without All Mail falls back cleanly to INBOX
+  const plainBoxes = [
+    { path: 'INBOX', name: 'INBOX', flags: new Set() },
+    { path: 'Sent', name: 'Sent', flags: new Set() },
+  ];
+  assert.equal(mailUtils.findSpecialFolderPath(plainBoxes, 'inbox'), 'INBOX');
+  assert.equal(mailUtils.findSpecialFolderPath([], 'inbox'), 'INBOX');
+});
+
+test('computeCatchUpSinceDate applies 1-day overlap and caps lookback window', () => {
+  const now = Date.parse('2026-12-22T12:00:00.000Z');
+  assert.equal(mailUtils.computeCatchUpSinceDate(null, { nowMs: now }), null);
+  assert.equal(mailUtils.computeCatchUpSinceDate('invalid', { nowMs: now }), null);
+
+  // Recent sync 2h ago -> overlaps 24h back from lastSyncedAt
+  const recent = mailUtils.computeCatchUpSinceDate('2026-12-22T10:00:00.000Z', { nowMs: now });
+  assert.equal(recent?.toISOString(), '2026-12-21T10:00:00.000Z');
+
+  // Very old sync 60d ago -> clamped to max 14d lookback
+  const clamped = mailUtils.computeCatchUpSinceDate('2026-10-01T10:00:00.000Z', { nowMs: now });
+  assert.equal(clamped?.toISOString(), '2026-12-08T12:00:00.000Z');
+});
+
+test('selectCatchUpUids catches all missed emails since cursor and respects per-sync cap', () => {
+  // Normal catch-up: 6 new emails arrived since UID 100 -> grabs all 6 without gap
+  assert.deepEqual(
+    mailUtils.selectCatchUpUids([106, 105, 104, 103, 102, 101, 100, 99], {
+      cursorValid: true,
+      lastSyncedUid: 100,
+      existingUids: [100, 99],
+      maxFetch: 25,
+    }),
+    {
+      targetUids: [106, 105, 104, 103, 102, 101],
+      remainingNewCount: 0,
+      highestServerUid: 106,
+    },
+  );
+
+  // Burst arrived exceeding cap: fetches newest maxFetch and reports remainingNewCount
+  const burst = Array.from({ length: 10 }, (_, i) => 200 - i);
+  assert.deepEqual(
+    mailUtils.selectCatchUpUids(burst, {
+      cursorValid: true,
+      lastSyncedUid: 150,
+      existingUids: [200, 199], // skip already-cached UIDs
+      maxFetch: 4,
+    }),
+    {
+      targetUids: [198, 197, 196, 195],
+      remainingNewCount: 4,
+      highestServerUid: 200,
+    },
+  );
+
+  // First-ever sync without cursor or since filter -> grabs only latest 3
+  assert.deepEqual(
+    mailUtils.selectCatchUpUids([50, 49, 48, 47, 46], {
+      cursorValid: false,
+      hasSinceFilter: false,
+      minLatest: 3,
+      maxFetch: 25,
+    }),
+    {
+      targetUids: [50, 49, 48],
+      remainingNewCount: 0,
+      highestServerUid: 50,
+    },
+  );
+
+  // Migration sync with since filter (no valid cursor yet) -> skips existing UIDs and respects cap
+  assert.deepEqual(
+    mailUtils.selectCatchUpUids([50, 49, 48, 47], {
+      cursorValid: false,
+      hasSinceFilter: true,
+      existingUids: [49],
+      maxFetch: 25,
+    }),
+    {
+      targetUids: [50, 48, 47],
+      remainingNewCount: 0,
+      highestServerUid: 50,
+    },
+  );
+});

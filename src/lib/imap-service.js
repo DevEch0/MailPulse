@@ -10,6 +10,9 @@ const {
   normalizeFolder,
   buildMessageId,
   findSpecialFolderPath,
+  MAX_CATCHUP_FETCH_PER_SYNC,
+  computeCatchUpSinceDate,
+  selectCatchUpUids,
 } = require('./mail-utils');
 
 const MAX_STORED_TEXT_CHARS = 32000; // ~32 KB per message to protect Atlas M0 512 MB limit
@@ -65,12 +68,21 @@ async function createImapClient(account, password) {
 
 async function resolveMailboxPath(client, folder = 'inbox') {
   const safeFolder = normalizeFolder(folder);
-  if (safeFolder === 'inbox') return 'INBOX';
   const mailboxes = await client.list();
   return findSpecialFolderPath(mailboxes, safeFolder);
 }
 
-async function parseImapMessage(account, msg, folder = 'inbox') {
+function readUidValidity(client) {
+  const raw = client && client.mailbox ? client.mailbox.uidValidity : null;
+  if (raw === null || raw === undefined || raw === '') return null;
+  return String(raw);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function parseImapMessage(account, msg, folder = 'inbox', mailboxPath = null) {
   const safeFolder = normalizeFolder(folder);
   const parsed = msg.source ? await simpleParser(msg.source) : null;
   const fromObj = parsed && parsed.from && parsed.from.value && parsed.from.value[0]
@@ -107,6 +119,7 @@ async function parseImapMessage(account, msg, folder = 'inbox') {
     accountId: account.id,
     accountEmail: account.email,
     folder: safeFolder,
+    mailboxPath: mailboxPath ? String(mailboxPath) : null,
     uid: Number(msg.uid),
     messageId: (parsed && parsed.messageId) || (msg.envelope && msg.envelope.messageId) || `${account.id}:${safeFolder}:${msg.uid}`,
     subject: String(subject).trim().slice(0, 300) || '(No Subject)',
@@ -163,8 +176,9 @@ async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3, fol
     const lock = await client.getMailboxLock(mailboxPath, { readOnly: true });
     try {
       const totalMessages = Number(client.mailbox ? client.mailbox.exists : 0);
+      const uidValidity = readUidValidity(client);
       if (totalMessages === 0) {
-        return { messages: [], totalMessages: 0, hasMoreOnServer: false, mailboxPath };
+        return { messages: [], totalMessages: 0, hasMoreOnServer: false, mailboxPath, uidValidity };
       }
 
       const uidsRaw = await client.search({ all: true }, { uid: true });
@@ -180,21 +194,22 @@ async function fetchMessagesFromImap(account, { beforeUid = null, limit = 3, fol
       const hasMoreOnServer = filtered.length > limit;
 
       if (targetUids.length === 0) {
-        return { messages: [], totalMessages: descUids.length, hasMoreOnServer: false, mailboxPath };
+        return { messages: [], totalMessages: descUids.length, hasMoreOnServer: false, mailboxPath, uidValidity };
       }
 
       const fetched = [];
       for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
-        const doc = await parseImapMessage(account, msg, safeFolder);
+        const doc = await parseImapMessage(account, msg, safeFolder, mailboxPath);
         fetched.push(doc);
       }
 
-      fetched.sort((a, b) => b.uid - a.uid);
+      fetched.sort((a, b) => (b.timestamp - a.timestamp) || (b.uid - a.uid));
       return {
         messages: fetched,
         totalMessages: descUids.length,
         hasMoreOnServer,
         mailboxPath,
+        uidValidity,
       };
     } finally {
       lock.release();
@@ -240,7 +255,7 @@ async function searchMessagesOnImap(account, query, limit = 20, folder = 'inbox'
 
       const fetched = [];
       for await (const msg of client.fetch(targetUids, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
-        const doc = await parseImapMessage(account, msg, safeFolder);
+        const doc = await parseImapMessage(account, msg, safeFolder, mailboxPath);
         fetched.push(doc);
       }
       fetched.sort((a, b) => b.timestamp - a.timestamp);
@@ -257,7 +272,156 @@ async function searchMessagesOnImap(account, query, limit = 20, folder = 'inbox'
   }
 }
 
-async function deleteMessageOnImap(account, uid, folder = 'inbox') {
+async function syncCatchUpFromImap(
+  account,
+  {
+    folder = 'inbox',
+    lastSyncedAt = null,
+    lastSyncedUid = null,
+    lastMailboxPath = null,
+    lastUidValidity = null,
+    existingEntries = [],
+    minLatest = 3,
+    maxFetch = MAX_CATCHUP_FETCH_PER_SYNC,
+    batchSize = 5,
+  } = {},
+) {
+  const safeFolder = normalizeFolder(folder);
+  const password = decryptSecret(account.encryptedAppPassword);
+  const client = await createImapClient(account, password);
+
+  try {
+    await client.connect();
+    const mailboxPath = await resolveMailboxPath(client, safeFolder);
+    if (!mailboxPath) {
+      return {
+        messages: [],
+        totalMessages: 0,
+        mailboxPath: null,
+        uidValidity: null,
+        highestServerUid: null,
+        hasMoreOnServer: false,
+        remainingNewCount: 0,
+        folderNotFound: true,
+      };
+    }
+
+    const lock = await client.getMailboxLock(mailboxPath, { readOnly: true });
+    try {
+      const totalMessages = Number(client.mailbox ? client.mailbox.exists : 0);
+      const uidValidity = readUidValidity(client);
+      if (totalMessages === 0) {
+        return {
+          messages: [],
+          totalMessages: 0,
+          mailboxPath,
+          uidValidity,
+          highestServerUid: null,
+          hasMoreOnServer: false,
+          remainingNewCount: 0,
+          folderNotFound: false,
+        };
+      }
+
+      const numericCursor = lastSyncedUid !== null && lastSyncedUid !== undefined && lastSyncedUid !== ''
+        ? Number(lastSyncedUid)
+        : null;
+      const cursorValid = Boolean(
+        numericCursor !== null
+        && Number.isFinite(numericCursor)
+        && numericCursor > 0
+        && lastMailboxPath === mailboxPath
+        && (!lastUidValidity || !uidValidity || String(lastUidValidity) === String(uidValidity)),
+      );
+
+      const sinceDate = cursorValid ? null : computeCatchUpSinceDate(lastSyncedAt);
+      let searchQuery;
+      if (cursorValid) {
+        searchQuery = { uid: `${numericCursor + 1}:*` };
+      } else if (sinceDate) {
+        searchQuery = { since: sinceDate };
+      } else {
+        searchQuery = { all: true };
+      }
+
+      const uidsRaw = await client.search(searchQuery, { uid: true });
+      const descUids = Array.isArray(uidsRaw)
+        ? uidsRaw.map(Number).filter(Number.isFinite).sort((a, b) => b - a)
+        : [];
+
+      // Filter cached UIDs strictly to docs that belong to the same mailbox UID space
+      const matchingExistingUids = Array.isArray(existingEntries)
+        ? existingEntries
+            .filter((entry) => {
+              if (!entry) return false;
+              const entryPath = entry.mailboxPath || (safeFolder === 'inbox' ? 'INBOX' : null);
+              return entryPath === mailboxPath;
+            })
+            .map((entry) => Number(entry.uid))
+            .filter(Number.isFinite)
+        : [];
+
+      const { targetUids, remainingNewCount, highestServerUid: rawHighest } = selectCatchUpUids(descUids, {
+        cursorValid,
+        lastSyncedUid: numericCursor,
+        existingUids: matchingExistingUids,
+        minLatest,
+        maxFetch,
+        hasSinceFilter: Boolean(!cursorValid && sinceDate),
+      });
+
+      let highestServerUid = rawHighest;
+      if (cursorValid) {
+        highestServerUid = rawHighest !== null
+          ? Math.max(numericCursor, rawHighest)
+          : numericCursor;
+      } else if (highestServerUid === null && sinceDate) {
+        const uidNext = Number(client.mailbox ? client.mailbox.uidNext : 0);
+        if (Number.isFinite(uidNext) && uidNext > 1) {
+          highestServerUid = uidNext - 1;
+        }
+      }
+
+      const safeBatchSize = Math.max(1, Math.min(Number(batchSize) || 5, 10));
+      const fetched = [];
+      for (let i = 0; i < targetUids.length; i += safeBatchSize) {
+        const batch = targetUids.slice(i, i + safeBatchSize);
+        for await (const msg of client.fetch(batch, { uid: true, flags: true, envelope: true, source: true }, { uid: true })) {
+          const doc = await parseImapMessage(account, msg, safeFolder, mailboxPath);
+          fetched.push(doc);
+        }
+        if (i + safeBatchSize < targetUids.length) {
+          await sleepMs(150);
+        }
+      }
+
+      fetched.sort((a, b) => (b.timestamp - a.timestamp) || (b.uid - a.uid));
+      const knownCountAfter = matchingExistingUids.length + targetUids.length;
+      const hasMoreOnServer = remainingNewCount > 0 || totalMessages > knownCountAfter;
+
+      return {
+        messages: fetched,
+        totalMessages,
+        mailboxPath,
+        uidValidity,
+        highestServerUid,
+        hasMoreOnServer,
+        remainingNewCount,
+        folderNotFound: false,
+      };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    try {
+      await client.logout();
+    } catch {
+      client.close();
+    }
+  }
+}
+
+async function deleteMessageOnImap(account, uid, folder = 'inbox', sourceMailboxPath = null) {
   const safeFolder = normalizeFolder(folder);
   const numericUid = Number(uid);
   if (!Number.isFinite(numericUid) || numericUid <= 0) {
@@ -270,7 +434,10 @@ async function deleteMessageOnImap(account, uid, folder = 'inbox') {
   try {
     await client.connect();
     const mailboxes = await client.list();
-    const sourcePath = safeFolder === 'inbox' ? 'INBOX' : findSpecialFolderPath(mailboxes, safeFolder);
+    const explicitPath = typeof sourceMailboxPath === 'string' && sourceMailboxPath.trim()
+      ? sourceMailboxPath.trim()
+      : null;
+    const sourcePath = explicitPath || findSpecialFolderPath(mailboxes, safeFolder);
     if (!sourcePath) {
       return { ok: true, action: 'deleted_permanently', alreadyMissing: true, mailbox: null };
     }
@@ -353,6 +520,7 @@ module.exports = {
   formatImapError,
   verifyImapConnection,
   fetchMessagesFromImap,
+  syncCatchUpFromImap,
   searchMessagesOnImap,
   deleteMessageOnImap,
   restoreMessageOnImap,

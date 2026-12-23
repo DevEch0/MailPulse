@@ -51,7 +51,20 @@ function resolveFolderFilter(filter) {
 
 function findSpecialFolderPath(mailboxes, targetFolder) {
   const safeFolder = normalizeFolder(targetFolder);
-  if (safeFolder === 'inbox') return 'INBOX';
+  if (safeFolder === 'inbox') {
+    if (!Array.isArray(mailboxes) || mailboxes.length === 0) return 'INBOX';
+    const selectableAll = mailboxes.filter((mb) => {
+      if (!mb || typeof mb.path !== 'string' || !mb.path.trim()) return false;
+      const flags = mb.flags instanceof Set ? Array.from(mb.flags) : (Array.isArray(mb.flags) ? mb.flags : []);
+      return !flags.some((f) => String(f).toLowerCase() === '\\noselect');
+    });
+    const bySpecial = selectableAll.find((mb) => String(mb.specialUse || '').toLowerCase() === '\\all');
+    if (bySpecial) return bySpecial.path;
+    const allNames = new Set(['[gmail]/all mail', '[google mail]/all mail', 'all mail', 'all mails']);
+    const byName = selectableAll.find((mb) => allNames.has(mb.path.toLowerCase()) || allNames.has(String(mb.name || '').toLowerCase()));
+    if (byName) return byName.path;
+    return 'INBOX';
+  }
   if (!Array.isArray(mailboxes) || mailboxes.length === 0) return null;
 
   const selectable = mailboxes.filter((mb) => {
@@ -273,6 +286,8 @@ function isLikelyYearOnly(code, context) {
 
 const MAX_PINNED_ACCOUNTS = 3;
 const AUTO_SYNC_MIN_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_CATCHUP_FETCH_PER_SYNC = 25;
+const MAX_CATCHUP_LOOKBACK_DAYS = 14;
 
 function isSyncedRecently(isoTimestamp, windowMs = AUTO_SYNC_MIN_INTERVAL_MS, nowMs = Date.now()) {
   if (!isoTimestamp) return false;
@@ -280,6 +295,69 @@ function isSyncedRecently(isoTimestamp, windowMs = AUTO_SYNC_MIN_INTERVAL_MS, no
   if (!Number.isFinite(syncedMs)) return false;
   const elapsed = Number(nowMs) - syncedMs;
   return elapsed >= 0 && elapsed < Number(windowMs);
+}
+
+function computeCatchUpSinceDate(
+  lastSyncedAt,
+  { overlapMs = 24 * 60 * 60 * 1000, maxLookbackDays = MAX_CATCHUP_LOOKBACK_DAYS, nowMs = Date.now() } = {},
+) {
+  if (!lastSyncedAt) return null;
+  const syncedMs = new Date(lastSyncedAt).getTime();
+  if (!Number.isFinite(syncedMs)) return null;
+  const floorMs = Number(nowMs) - Number(maxLookbackDays) * 24 * 60 * 60 * 1000;
+  const rawSinceMs = syncedMs - Number(overlapMs);
+  return new Date(Math.max(floorMs, Math.min(rawSinceMs, Number(nowMs))));
+}
+
+/**
+ * @param {number[]} serverUidsDesc
+ * @param {{
+ *   cursorValid?: boolean,
+ *   lastSyncedUid?: number | null,
+ *   existingUids?: number[],
+ *   minLatest?: number,
+ *   maxFetch?: number,
+ *   hasSinceFilter?: boolean,
+ * }} [options]
+ */
+function selectCatchUpUids(
+  serverUidsDesc,
+  {
+    cursorValid = false,
+    lastSyncedUid = null,
+    existingUids = [],
+    minLatest = 3,
+    maxFetch = MAX_CATCHUP_FETCH_PER_SYNC,
+    hasSinceFilter = false,
+  } = {},
+) {
+  const desc = Array.isArray(serverUidsDesc)
+    ? serverUidsDesc.map(Number).filter(Number.isFinite).sort((a, b) => b - a)
+    : [];
+  if (desc.length === 0) {
+    return { targetUids: [], remainingNewCount: 0, highestServerUid: null };
+  }
+
+  const highestServerUid = desc[0];
+  const existingSet = new Set(
+    (Array.isArray(existingUids) ? existingUids : []).map(Number).filter(Number.isFinite),
+  );
+  const safeMax = Math.max(1, Number(maxFetch) || MAX_CATCHUP_FETCH_PER_SYNC);
+  const safeMin = Math.max(1, Number(minLatest) || 3);
+
+  let candidates;
+  if (cursorValid && lastSyncedUid !== null && Number.isFinite(Number(lastSyncedUid))) {
+    const cursorNum = Number(lastSyncedUid);
+    candidates = desc.filter((uid) => uid > cursorNum && !existingSet.has(uid));
+  } else if (hasSinceFilter) {
+    candidates = desc.filter((uid) => !existingSet.has(uid));
+  } else {
+    candidates = desc.slice(0, safeMin).filter((uid) => !existingSet.has(uid));
+  }
+
+  const targetUids = candidates.slice(0, safeMax);
+  const remainingNewCount = Math.max(0, candidates.length - targetUids.length);
+  return { targetUids, remainingNewCount, highestServerUid };
 }
 
 function toTimestampOrMax(value) {
@@ -504,7 +582,11 @@ module.exports = {
   extractOtpCodes,
   MAX_PINNED_ACCOUNTS,
   AUTO_SYNC_MIN_INTERVAL_MS,
+  MAX_CATCHUP_FETCH_PER_SYNC,
+  MAX_CATCHUP_LOOKBACK_DAYS,
   isSyncedRecently,
+  computeCatchUpSinceDate,
+  selectCatchUpUids,
   isAccountDeleted,
   sortAccountsForDisplay,
   sortDeletedAccounts,

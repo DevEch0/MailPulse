@@ -39,11 +39,13 @@ const {
   isAllowedCorsOrigin,
   normalizeFolder,
   resolveFolderFilter,
+  MAX_CATCHUP_FETCH_PER_SYNC,
 } = require('./src/lib/mail-utils');
 const {
   formatImapError,
   verifyImapConnection,
   fetchMessagesFromImap,
+  syncCatchUpFromImap,
   searchMessagesOnImap,
   deleteMessageOnImap,
   restoreMessageOnImap,
@@ -503,39 +505,88 @@ async function startServer() {
   async function upsertParsedMessages(account, messages, folder = 'inbox') {
     if (!Array.isArray(messages) || messages.length === 0) return 0;
 
+    const safeFolder = normalizeFolder(folder);
     const ids = messages.map((m) => m._id);
+    const messageIds = Array.from(
+      new Set(
+        messages
+          .map((m) => (typeof m.messageId === 'string' ? m.messageId.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+
     const existingDocs = await col.find(
       { _id: { $in: ids } },
-      { projection: { _id: 1, seen: 1, flagged: 1, userModifiedSeen: 1, userModifiedFlagged: 1 } },
+      { projection: { _id: 1, messageId: 1, mailboxPath: 1, seen: 1, flagged: 1, userModifiedSeen: 1, userModifiedFlagged: 1 } },
     );
     const existingMap = new Map(existingDocs.map((d) => [d._id, d]));
 
+    // Find legacy docs (e.g. old INBOX UIDs) that share an RFC 822 messageId with new All Mail docs
+    const dupByMsgIdMap = new Map();
+    if (messageIds.length > 0) {
+      const { dbFilter: folderFilter } = buildFolderDbFilter(account.id, safeFolder === 'inbox' ? 'all' : safeFolder);
+      const dupDocs = await col.find(
+        { ...folderFilter, messageId: { $in: messageIds } },
+        { projection: { _id: 1, messageId: 1, mailboxPath: 1, seen: 1, flagged: 1, userModifiedSeen: 1, userModifiedFlagged: 1 } },
+      );
+      for (const doc of dupDocs) {
+        if (!doc.messageId) continue;
+        const list = dupByMsgIdMap.get(doc.messageId) || [];
+        list.push(doc);
+        dupByMsgIdMap.set(doc.messageId, list);
+      }
+    }
+
     let inserted = 0;
     const ops = [];
+    const staleDeleteIds = new Set();
     const nowIso = new Date().toISOString();
 
     for (const msg of messages) {
       const existing = existingMap.get(msg._id);
-      if (existing) {
+      const isSameMessage = Boolean(existing && (!existing.messageId || !msg.messageId || existing.messageId === msg.messageId));
+      const sameMsgIdMatches = msg.messageId ? (dupByMsgIdMap.get(msg.messageId) || []) : [];
+      const legacyMatch = sameMsgIdMatches.find((d) => d._id !== msg._id);
+
+      for (const dup of sameMsgIdMatches) {
+        if (dup._id !== msg._id) {
+          staleDeleteIds.add(dup._id);
+        }
+      }
+
+      if (isSameMessage) {
+        const updateSet = {
+          seen: existing.userModifiedSeen ? existing.seen : msg.seen,
+          flagged: existing.userModifiedFlagged ? existing.flagged : msg.flagged,
+          updatedAt: nowIso,
+        };
+        if (msg.mailboxPath && existing.mailboxPath !== msg.mailboxPath) {
+          updateSet.mailboxPath = msg.mailboxPath;
+        }
         ops.push({
           updateOne: {
             filter: { _id: msg._id },
-            update: {
-              $set: {
-                seen: existing.userModifiedSeen ? existing.seen : msg.seen,
-                flagged: existing.userModifiedFlagged ? existing.flagged : msg.flagged,
-                updatedAt: nowIso,
-              },
-            },
+            update: { $set: updateSet },
           },
         });
       } else {
-        inserted += 1;
+        const mergedMsg = legacyMatch
+          ? {
+              ...msg,
+              seen: legacyMatch.userModifiedSeen ? legacyMatch.seen : msg.seen,
+              flagged: legacyMatch.userModifiedFlagged ? legacyMatch.flagged : msg.flagged,
+              userModifiedSeen: Boolean(legacyMatch.userModifiedSeen),
+              userModifiedFlagged: Boolean(legacyMatch.userModifiedFlagged),
+            }
+          : msg;
+        if (!legacyMatch) {
+          inserted += 1;
+        }
         ops.push({
           updateOne: {
             filter: { _id: msg._id },
             update: {
-              $set: { ...msg, createdAt: nowIso },
+              $set: { ...mergedMsg, createdAt: nowIso },
             },
             upsert: true,
           },
@@ -543,13 +594,43 @@ async function startServer() {
       }
     }
 
+    for (const staleId of staleDeleteIds) {
+      ops.push({ deleteOne: { filter: { _id: staleId } } });
+    }
+
     if (ops.length > 0) {
       await col.bulkWrite(ops, { ordered: false });
     }
     if (inserted > 0) {
-      await pruneOldMessagesIfNeeded(account.id, folder);
+      await pruneOldMessagesIfNeeded(account.id, safeFolder);
     }
     return inserted;
+  }
+
+  function getFolderCursorFields(account, folder) {
+    const safeFolder = normalizeFolder(folder);
+    if (safeFolder === 'spam') {
+      return {
+        lastSyncedAt: account.lastSpamSyncedAt || null,
+        lastSyncedUid: account.spamLastSyncedUid ?? null,
+        lastMailboxPath: account.spamMailboxPath || null,
+        lastUidValidity: account.spamUidValidity || null,
+      };
+    }
+    if (safeFolder === 'trash') {
+      return {
+        lastSyncedAt: account.lastTrashSyncedAt || null,
+        lastSyncedUid: account.trashLastSyncedUid ?? null,
+        lastMailboxPath: account.trashMailboxPath || null,
+        lastUidValidity: account.trashUidValidity || null,
+      };
+    }
+    return {
+      lastSyncedAt: account.lastSyncedAt || null,
+      lastSyncedUid: account.lastSyncedUid ?? null,
+      lastMailboxPath: account.allMailPath || null,
+      lastUidValidity: account.allMailUidValidity || null,
+    };
   }
 
   async function syncAccountLatest(account, limit = 3, { force = false, folder = 'inbox' } = {}) {
@@ -576,8 +657,25 @@ async function startServer() {
     io.to('admin').emit('sync:start', { accountId: account.id, email: account.email, scope: 'latest', folder: safeFolder });
 
     try {
-      const result = await fetchMessagesFromImap(account, { limit, folder: safeFolder });
+      const cursor = getFolderCursorFields(account, safeFolder);
+      const { dbFilter: existingFilter } = buildFolderDbFilter(account.id, safeFolder === 'inbox' ? 'all' : safeFolder);
+      const existingEntries = await col.find(existingFilter, {
+        projection: { uid: 1, mailboxPath: 1 },
+      });
+
+      const result = await syncCatchUpFromImap(account, {
+        folder: safeFolder,
+        lastSyncedAt: cursor.lastSyncedAt,
+        lastSyncedUid: cursor.lastSyncedUid,
+        lastMailboxPath: cursor.lastMailboxPath,
+        lastUidValidity: cursor.lastUidValidity,
+        existingEntries,
+        minLatest: Math.max(1, Math.min(Number(limit) || 3, 25)),
+        maxFetch: MAX_CATCHUP_FETCH_PER_SYNC,
+        batchSize: 5,
+      });
       const newCount = await upsertParsedMessages(account, result.messages, safeFolder);
+      const remainingNewCount = Number(result.remainingNewCount || 0);
       const nowIso = new Date().toISOString();
 
       const accountUpdates = {
@@ -585,15 +683,25 @@ async function startServer() {
         lastError: null,
         updatedAt: nowIso,
       };
+      const canAdvanceCursor = remainingNewCount === 0 && result.highestServerUid !== null && Number.isFinite(Number(result.highestServerUid));
       if (safeFolder === 'inbox') {
         accountUpdates.lastSyncedAt = nowIso;
         accountUpdates.totalMessages = result.totalMessages;
+        if (result.mailboxPath) accountUpdates.allMailPath = result.mailboxPath;
+        if (result.uidValidity) accountUpdates.allMailUidValidity = result.uidValidity;
+        if (canAdvanceCursor) accountUpdates.lastSyncedUid = Number(result.highestServerUid);
       } else if (safeFolder === 'spam') {
         accountUpdates.lastSpamSyncedAt = nowIso;
         accountUpdates.spamTotalMessages = result.totalMessages;
+        if (result.mailboxPath) accountUpdates.spamMailboxPath = result.mailboxPath;
+        if (result.uidValidity) accountUpdates.spamUidValidity = result.uidValidity;
+        if (canAdvanceCursor) accountUpdates.spamLastSyncedUid = Number(result.highestServerUid);
       } else if (safeFolder === 'trash') {
         accountUpdates.lastTrashSyncedAt = nowIso;
         accountUpdates.trashTotalMessages = result.totalMessages;
+        if (result.mailboxPath) accountUpdates.trashMailboxPath = result.mailboxPath;
+        if (result.uidValidity) accountUpdates.trashUidValidity = result.uidValidity;
+        if (canAdvanceCursor) accountUpdates.trashLastSyncedUid = Number(result.highestServerUid);
       }
 
       await col.updateOne(
@@ -608,6 +716,7 @@ async function startServer() {
         email: account.email,
         folder: safeFolder,
         newCount,
+        remainingNewCount,
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
         lastSyncedAt: nowIso,
@@ -618,6 +727,7 @@ async function startServer() {
         ok: true,
         folder: safeFolder,
         newCount,
+        remainingNewCount,
         totalMessages: result.totalMessages,
         hasMoreOnServer: result.hasMoreOnServer,
       };
@@ -1398,7 +1508,7 @@ async function startServer() {
     }
 
     const rows = await col.find(dbFilter, {
-      sort: { uid: -1 },
+      sort: { timestamp: -1, uid: -1 },
       limit: limit + 1,
       projection: MESSAGE_SUMMARY_PROJECTION,
     });
@@ -1441,7 +1551,7 @@ async function startServer() {
     const { dbFilter } = buildFolderDbFilter(id, folder === 'inbox' ? 'all' : folder);
     const rows = await col.find(
       dbFilter,
-      { sort: { uid: -1 }, limit: limit + 1, projection: MESSAGE_SUMMARY_PROJECTION },
+      { sort: { timestamp: -1, uid: -1 }, limit: limit + 1, projection: MESSAGE_SUMMARY_PROJECTION },
     );
     const hasMoreCached = rows.length > limit;
     const hasMoreOnServer = Boolean(syncResult.hasMoreOnServer);
@@ -1459,6 +1569,7 @@ async function startServer() {
       reason: syncResult.reason || null,
       error: syncResult.error || null,
       newCount: syncResult.newCount || 0,
+      remainingNewCount: syncResult.remainingNewCount || 0,
       account: sanitizeAccountForClient(updatedAcc),
       accounts,
       messages: items.map((m) => sanitizeMessageSummary(m, accountMap)),
@@ -1555,10 +1666,16 @@ async function startServer() {
       if (folder === 'inbox') {
         updates.lastSyncedAt = updates.updatedAt;
         updates.totalMessages = result.totalMessages;
+        if (result.mailboxPath) updates.allMailPath = result.mailboxPath;
+        if (result.uidValidity) updates.allMailUidValidity = result.uidValidity;
       } else if (folder === 'spam') {
         updates.spamTotalMessages = result.totalMessages;
+        if (result.mailboxPath) updates.spamMailboxPath = result.mailboxPath;
+        if (result.uidValidity) updates.spamUidValidity = result.uidValidity;
       } else if (folder === 'trash') {
         updates.trashTotalMessages = result.totalMessages;
+        if (result.mailboxPath) updates.trashMailboxPath = result.mailboxPath;
+        if (result.uidValidity) updates.trashUidValidity = result.uidValidity;
       }
       await col.updateOne({ _id: `account:${id}` }, { $set: updates });
       invalidateDataCaches();
@@ -1827,7 +1944,7 @@ async function startServer() {
     const folder = normalizeFolder(msg.folder);
     syncInFlight.add(account.id);
     try {
-      const imapResult = await deleteMessageOnImap(account, msg.uid, folder);
+      const imapResult = await deleteMessageOnImap(account, msg.uid, folder, msg.mailboxPath || null);
       await col.deleteOne({ _id: msgId, type: 'message' });
 
       // Clear Trash sync cooldown so opening Trash right after moving reflects the change immediately
@@ -2272,6 +2389,15 @@ async function startServer() {
             lastSyncedAt: null,
             lastSpamSyncedAt: null,
             lastTrashSyncedAt: null,
+            lastSyncedUid: null,
+            allMailPath: null,
+            allMailUidValidity: null,
+            spamLastSyncedUid: null,
+            spamMailboxPath: null,
+            spamUidValidity: null,
+            trashLastSyncedUid: null,
+            trashMailboxPath: null,
+            trashUidValidity: null,
             updatedAt: nowIso,
           },
         },
@@ -2295,6 +2421,15 @@ async function startServer() {
               lastSyncedAt: null,
               lastSpamSyncedAt: null,
               lastTrashSyncedAt: null,
+              lastSyncedUid: null,
+              allMailPath: null,
+              allMailUidValidity: null,
+              spamLastSyncedUid: null,
+              spamMailboxPath: null,
+              spamUidValidity: null,
+              trashLastSyncedUid: null,
+              trashMailboxPath: null,
+              trashUidValidity: null,
               updatedAt: nowIso,
             },
           },

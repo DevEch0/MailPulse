@@ -45,7 +45,7 @@ window.mailPulseApp = function mailPulseApp() {
       {
         id: 'all',
         label: 'All',
-        hint: 'Inbox',
+        hint: 'All Mails',
         activeClass: 'bg-cyan-400 text-slate-950 font-semibold',
         inactiveIconClass: 'text-cyan-300',
         triggerClass: 'border-cyan-400/35 bg-cyan-400/12 text-cyan-100',
@@ -302,7 +302,7 @@ window.mailPulseApp = function mailPulseApp() {
     get activeFolderLabel() {
       if (this.filterMode === 'spam') return 'Spam';
       if (this.filterMode === 'trash') return 'Trash';
-      return 'Inbox';
+      return 'All Mails';
     },
 
     get currentFilterMeta() {
@@ -990,8 +990,13 @@ window.mailPulseApp = function mailPulseApp() {
         } else if (data.skipped) {
           if (!silentEmpty) this.pushToast('Sync is already running for this account.', 'info');
         } else if (!silentEmpty || data.newCount > 0) {
-          const folderText = folder === 'inbox' ? 'Inbox' : this.activeFolderLabel;
-          this.pushToast(data.newCount > 0 ? `Synced ${data.newCount} new email(s) from ${folderText}.` : `${folderText} is up to date.`, 'success');
+          const folderText = folder === 'inbox' ? 'All Mails' : this.activeFolderLabel;
+          const remaining = Number(data.remainingNewCount || 0);
+          if (data.newCount > 0 && remaining > 0) {
+            this.pushToast(`Synced ${data.newCount} new email(s) from ${folderText} (${remaining} more pending — sync again).`, 'success');
+          } else {
+            this.pushToast(data.newCount > 0 ? `Synced ${data.newCount} new email(s) from ${folderText}.` : `${folderText} is up to date.`, 'success');
+          }
         }
         this.loadStats();
       } catch (err) {
@@ -1049,8 +1054,16 @@ window.mailPulseApp = function mailPulseApp() {
           if (failed.length > 0) {
             this.feedError = `${failed.length} account(s) could not sync: ${failed[0].error}`;
           } else if (!silentEmpty) {
-            const folderText = folder === 'inbox' ? 'all accounts' : `${this.activeFolderLabel} across all accounts`;
-            this.pushToast(`Refreshed latest 3 emails from ${folderText}.`, 'success');
+            const folderText = folder === 'inbox' ? 'All Mails across all accounts' : `${this.activeFolderLabel} across all accounts`;
+            const totalNew = (data.results || []).reduce((sum, r) => sum + Number(r.newCount || 0), 0);
+            const totalPending = (data.results || []).reduce((sum, r) => sum + Number(r.remainingNewCount || 0), 0);
+            if (totalNew > 0 && totalPending > 0) {
+              this.pushToast(`Synced ${totalNew} new email(s) from ${folderText} (${totalPending} more pending).`, 'success');
+            } else if (totalNew > 0) {
+              this.pushToast(`Synced ${totalNew} new email(s) from ${folderText}.`, 'success');
+            } else {
+              this.pushToast(`Checked ${folderText} — up to date.`, 'success');
+            }
           }
         }
         this.loadStats();

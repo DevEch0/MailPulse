@@ -887,7 +887,7 @@
               ></h3>
               <p
                 class="mt-2 text-sm text-slate-400"
-                x-text="searchActive ? 'Try a different keyword or click Search IMAP Live above.' : (activeView === 'all' ? 'Click Refresh All to fetch the latest 3 emails from ' + (activeFolder === 'inbox' ? 'every saved account.' : activeFolderLabel + ' across all accounts.') : 'Click Refresh to pull the latest 3 emails from Gmail ' + activeFolderLabel + '.')"
+                x-text="searchActive ? 'Try a different keyword or click Search IMAP Live above.' : (activeView === 'all' ? 'Click Refresh All to sync emails from ' + (activeFolder === 'inbox' ? 'All Mails across every saved account.' : activeFolderLabel + ' across all accounts.') : 'Click Refresh to sync emails from Gmail ' + activeFolderLabel + '.')"
               ></p>
               <button
                 x-show="!searchActive"
@@ -896,7 +896,7 @@
                 :disabled="isSyncing"
                 class="btn-luminous mt-5 min-h-[44px] rounded-xl px-5 py-2 text-sm font-semibold disabled:opacity-60"
               >
-                <span x-text="isSyncing ? 'Syncing…' : (activeView === 'all' ? 'Fetch Latest 3 From All' : 'Fetch Latest 3 Emails')"></span>
+                <span x-text="isSyncing ? 'Syncing…' : (activeView === 'all' ? 'Sync All Mails' : 'Sync ' + activeFolderLabel)"></span>
               </button>
             </div>
 
